@@ -209,10 +209,14 @@ export class PracticeSets {
     return this.describe(this.row(id));
   }
 
-  /** All sets, grouped order: groups by their first set's position, then sets by sort_order. */
+  /** All sets: groups in the order they were first created, then sets by sort_order. */
   list(opts: { group?: string } = {}) {
     const rows = this.db
-      .prepare(`SELECT * FROM practice_sets ${opts.group !== undefined ? 'WHERE group_name = ?' : ''} ORDER BY group_name, sort_order, id`)
+      .prepare(
+        `SELECT p.* FROM practice_sets p
+         ${opts.group !== undefined ? 'WHERE p.group_name = ?' : ''}
+         ORDER BY (SELECT MIN(id) FROM practice_sets g WHERE g.group_name = p.group_name), p.sort_order, p.id`,
+      )
       .all(...(opts.group !== undefined ? [opts.group] : [])) as unknown as Row[];
     return rows.map((r) => this.describe(r));
   }

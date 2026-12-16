@@ -70,6 +70,9 @@ test('practice sets: batch create is idempotent, validates tags and ids, and rep
   assert.equal(by.get('Mock 1')!.last_run, null);
   // Listed by group, then position.
   assert.deepEqual(list.map((p) => p.name), ['Mock 1', 'Random quant', 'Percentages', 'Due reviews']);
+  // Groups keep the order they were created in, not alphabetical ("Review" after "Quant" after "Mock tests").
+  app.practice.create([{ name: 'Later', group: 'A first alphabetically', mode: 'srs' }]);
+  assert.equal(app.practice.list().at(-1)!.name, 'Later');
 });
 
 test('practice sets: every start is a fresh session; last run and run count follow the answers', () => {
