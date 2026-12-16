@@ -16,6 +16,10 @@ export const links = {
   question: (qid: unknown) => (id(qid) ? `${webOrigin()}/library/${qid}` : undefined),
   session: (sid: unknown) => (id(sid) ? `${webOrigin()}/study/${sid}` : undefined),
   tag: (tid: unknown) => (id(tid) ? `${webOrigin()}/library?tag=${tid}` : undefined),
+  practicePage: () => `${webOrigin()}/practice`,
+  practiceSet: (pid: unknown) => (id(pid) ? `${webOrigin()}/practice#set-${pid}` : undefined),
+  /** Starts a fresh session from the saved set every time it is opened. */
+  startPracticeSet: (pid: unknown) => (id(pid) ? `${webOrigin()}/practice/${pid}/start` : undefined),
   /** One tap starts this session; the page reads the parameters and starts it. Tags are ids, not paths. */
   start(cfg: { mode?: Mode; tagIds?: number[]; limit?: number }): string {
     const p = new URLSearchParams({ mode: cfg.mode ?? 'adaptive' });

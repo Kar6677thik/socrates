@@ -8,6 +8,7 @@ import { embed, embedText } from '../core/embed.ts';
 import { saveImage, fetchImage, decodeBase64 } from '../core/media.ts';
 
 import { links } from '../core/links.ts';
+import { PracticeSetInput } from '../core/practice.ts';
 
 const INSTRUCTIONS = `Socrates is the user's personal quiz platform. You add and maintain questions, grade free-text answers, and read performance data to target weak areas.
 
@@ -555,6 +556,62 @@ export function buildMcpServer(app: App, opts: { fallbackClient?: string; scopes
       const s = app.study.startSession({ mode: 'adaptive', ...args });
       return { result: { session_id: s.session_id, questions: s.questions.length, url: links.session(s.session_id) } };
     }),
+  );
+
+  // ---------------- Practice sets ----------------
+
+  server.registerTool(
+    'create_practice_sets',
+    {
+      title: 'Create practice sets',
+      description:
+        'Save 1-100 reusable quiz definitions the user can retake from the Practice sets page as often as they like (each start makes a fresh session, unlike the one-off sessions `create_quiz` makes). Each needs a name, and tags and/or question_ids unless mode is adaptive, weak or srs. Tags must exist (`resolve_tags`). Sets are listed under their group. A set whose group and name already exist is reported as "exists", so retries never duplicate.',
+      inputSchema: { items: z.array(PracticeSetInput).min(1).max(100) },
+    },
+    write('create_practice_sets', ({ items }: { items: unknown[] }) => {
+      const results = app.practice.create(items, actor());
+      const created = results.filter((r) => r.status === 'created').map((r: any) => r.id as number);
+      return {
+        result: {
+          results: results.map((r) => ('id' in r ? { ...r, url: links.practiceSet(r.id), start_url: links.startPracticeSet(r.id) } : r)),
+          page: links.practicePage(),
+        },
+        undo: created.length ? { kind: 'delete_practice_sets', ids: created } : null,
+      };
+    }),
+  );
+
+  server.registerTool(
+    'list_practice_sets',
+    {
+      title: 'List practice sets',
+      description:
+        'The saved practice sets, by group: definition, how many questions a run has, how many runs so far and the last run\'s score. start_url starts a fresh run in one tap; give it to the user as is.',
+      inputSchema: { group: z.string().optional().describe('Only this group') },
+      annotations: { readOnlyHint: true },
+    },
+    read(({ group }: { group?: string }) => ({ sets: app.practice.list({ group }), page: links.practicePage() })),
+  );
+
+  server.registerTool(
+    'update_practice_set',
+    {
+      title: 'Update practice set',
+      description:
+        'Change a practice set. Pass only the fields to change (same fields as `create_practice_sets`: name, group, description, mode, tags, question_ids, limit, time_limit_s, types, difficulty, sort_order); null clears an optional field. Changing group moves it to the end of that group unless sort_order is given.',
+      inputSchema: { id: z.number().int(), changes: z.record(z.string(), z.unknown()) },
+    },
+    write('update_practice_set', ({ id, changes }: { id: number; changes: Record<string, unknown> }) => ({ result: app.practice.update(id, changes) })),
+  );
+
+  server.registerTool(
+    'delete_practice_set',
+    {
+      title: 'Delete practice set',
+      description: 'Delete a saved practice set. Past runs and their answers are kept. Confirm with the user first unless they asked for it explicitly.',
+      inputSchema: { id: z.number().int() },
+    },
+    write('delete_practice_set', ({ id }: { id: number }) => ({ result: app.practice.delete(id) })),
   );
 
   // ---------------- Prompts ----------------
