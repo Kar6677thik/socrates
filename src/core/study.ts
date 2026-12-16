@@ -454,6 +454,48 @@ export class Study {
     });
   }
 
+  /**
+   * Remove answers as if they had never been given, e.g. the blank answers an out-of-time exam auto-submitted.
+   * Deletes them; rebuilds each affected question's review card from its remaining answers, in order; then replays
+   * calibration (tag mastery, question difficulty) over the whole remaining history, since every later update
+   * started from the state those answers had pushed. Unlike undo, this works on any answers, not just the latest.
+   */
+  removeAttempts(ids: number[]) {
+    return tx(this.db, () => {
+      const uniq = [...new Set(ids)].filter((x) => Number.isInteger(x));
+      if (!uniq.length) return { removed: 0, questions: 0, cards_rebuilt: 0, replayed: 0 };
+      const rows = this.db.prepare(`SELECT id, question_id FROM attempts WHERE id IN (${uniq.map(() => '?').join(',')})`).all(...uniq) as { id: number; question_id: number }[];
+      const qids = [...new Set(rows.map((r) => r.question_id))];
+      for (const r of rows) {
+        this.db.prepare('DELETE FROM attempt_events WHERE attempt_id = ?').run(r.id);
+        this.db.prepare('DELETE FROM grades WHERE attempt_id = ?').run(r.id);
+        this.db.prepare('DELETE FROM attempts WHERE id = ?').run(r.id);
+      }
+      // Review cards: replay each affected question's remaining rated answers from a blank card.
+      let cards = 0;
+      for (const q of qids) {
+        this.db.prepare('DELETE FROM srs_cards WHERE question_id = ?').run(q);
+        for (const a of this.db.prepare('SELECT id, rating, answered_at FROM attempts WHERE question_id = ? AND rating IS NOT NULL ORDER BY answered_at, id').all(q) as { id: number; rating: number; answered_at: number }[]) {
+          const r = review(this.db, q, a.rating as any, a.answered_at);
+          this.db.prepare('UPDATE attempts SET srs_before = ? WHERE id = ?').run(r.before, a.id);
+        }
+        this.db.prepare(`UPDATE questions SET flagged_reason = NULL WHERE id = ? AND flagged_reason LIKE 'Leech:%'`).run(q);
+        this.checkLeech(q);
+        cards++;
+      }
+      // Calibration: from the priors, every remaining graded answer in order.
+      this.db.prepare('DELETE FROM ability').run();
+      this.db.prepare('UPDATE questions SET irt_b = NULL, irt_n = 0').run();
+      const all = this.db.prepare('SELECT id, question_id, score FROM attempts WHERE score IS NOT NULL ORDER BY answered_at, id').all() as { id: number; question_id: number; score: number }[];
+      const set = this.db.prepare('UPDATE attempts SET p_pred = ?, engine_before = ? WHERE id = ?');
+      for (const a of all) {
+        const e = this.engine.update(a.question_id, a.score);
+        set.run(e.p, JSON.stringify(e.before), a.id);
+      }
+      return { removed: rows.length, questions: qids.length, cards_rebuilt: cards, replayed: all.length };
+    });
+  }
+
   /** Record a grade for a pending (or any) attempt: agent grading, self grading or override. */
   grade(attemptId: number, g: { score: number; feedback?: string; rubric_scores?: unknown; grader: string }) {
     return tx(this.db, () => {

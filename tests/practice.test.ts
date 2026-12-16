@@ -193,3 +193,65 @@ test('HTTP: the page API lists, creates, reorders and starts sets', async () => 
   assert.equal((await req(`/practice-sets/${two}`, 'DELETE')).status, 200);
   assert.deepEqual((await (await req('/practice-sets')).json()).items.map((p: any) => p.name), ['One!']);
 });
+
+test('removing blank auto-submitted answers leaves mastery, difficulty and review cards as if they never happened', () => {
+  const play = (withBlanks: boolean) => {
+    const { app, pct, avg } = bank();
+    const answer = (qid: number, ok: boolean, time = 3000) =>
+      app.study.submit({ question_id: qid, response: { value: ok }, shown_at: Date.now() - time, time_ms: time }) as any;
+    const blanks: number[] = [];
+    answer(pct[0], true);
+    if (withBlanks) for (const q of pct.slice(1, 6)) blanks.push(answer(q, false, 0).attempt_id); // the expired exam
+    answer(pct[1], true);
+    answer(avg[0], false);
+    answer(pct[2], true);
+    answer(pct[1], true);
+    return { app, blanks, pct };
+  };
+  const clean = play(false);
+  const dirty = play(true);
+  const r = dirty.app.study.removeAttempts(dirty.blanks);
+  assert.equal(r.removed, 5);
+  assert.equal(r.questions, 5);
+  const ability = (app: App) => (app.db.prepare('SELECT t.path, a.theta, a.n FROM ability a JOIN tags t ON t.id = a.tag_id ORDER BY t.path').all() as any[]).map((x) => [x.path, +x.theta.toFixed(9), x.n]);
+  assert.deepEqual(ability(dirty.app), ability(clean.app), 'tag mastery as if the blanks never happened');
+  const qstate = (app: App) => (app.db.prepare('SELECT id, irt_b, irt_n FROM questions ORDER BY id').all() as any[]).map((x) => [x.id, x.irt_b == null ? null : +x.irt_b.toFixed(9), x.irt_n]);
+  assert.deepEqual(qstate(dirty.app), qstate(clean.app), 'question difficulty too');
+  const cards = (app: App) => (app.db.prepare('SELECT question_id, state, reps, lapses FROM srs_cards ORDER BY question_id').all() as any[]).map((x) => [x.question_id, x.state, x.reps, x.lapses]);
+  assert.deepEqual(cards(dirty.app), cards(clean.app), 'review cards: blank-only questions are new again, others replayed');
+  assert.equal((dirty.app.db.prepare('SELECT COUNT(*) n FROM attempts').get() as any).n, (clean.app.db.prepare('SELECT COUNT(*) n FROM attempts').get() as any).n);
+  // The latest answer can still be undone afterwards.
+  const last = (dirty.app.db.prepare('SELECT MAX(id) id FROM attempts').get() as any).id;
+  assert.doesNotThrow(() => dirty.app.study.undo(last));
+});
+
+test('the maintenance command: dry run lists, --apply backs up and removes only blank auto-submitted answers', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'socrates-blank-'));
+  const { openDb } = await import('../src/core/db.ts');
+  const app = new App(join(dir, 'socrates.db'));
+  app.tags.create('aptitude > quant');
+  const ids = (app.questions.add([0, 1, 2].map((i) => ({ type: 'true_false', prompt: `Quant fact number ${i} about ${i * 13}`, correct: true, tags: ['aptitude > quant'] }))) as any[]).map((r) => r.id);
+  const s = app.study.startSession({ mode: 'exam', question_ids: ids });
+  app.study.submit({ question_id: ids[0], session_id: s.session_id, response: { value: true }, shown_at: Date.now() - 4000, time_ms: 4000 });
+  app.study.submit({ question_id: ids[1], session_id: s.session_id, response: { value: false }, shown_at: Date.now(), time_ms: 0 });
+  app.study.submit({ question_id: ids[2], session_id: s.session_id, response: { value: false }, shown_at: Date.now(), time_ms: 0 });
+  app.db.close();
+  const run = (...extra: string[]) => spawnSync(process.execPath, ['--no-warnings', 'src/maintenance/remove-blank-answers.ts', '--sessions', `${s.session_id}-${s.session_id}`, ...extra], {
+    env: { ...process.env, SOCRATES_DATA: dir, SOCRATES_EMBEDDINGS: 'off' }, encoding: 'utf8',
+  });
+  const dry = run();
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /2 blank auto-submitted answers on 2 questions; 1 real answers kept/);
+  assert.match(dry.stdout, /Dry run/);
+  const applied = run('--apply');
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.match(applied.stdout, /Backup: .*pre-remove-blank-answers/);
+  assert.match(applied.stdout, /Removed 2 answers/);
+  const db = openDb(join(dir, 'socrates.db'));
+  assert.deepEqual((db.prepare('SELECT question_id, time_ms FROM attempts ORDER BY id').all() as any[]).map((x) => [x.question_id, x.time_ms]), [[ids[0], 4000]]);
+  db.close();
+});
