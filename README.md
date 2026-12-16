@@ -61,7 +61,7 @@ Settings → *Connect an AI agent* shows the exact commands with your paths and 
 | Questions | `add_questions` (bulk, `dry_run`, `client_ref`), `check_duplicates`, `update_question`, `set_question_status`, `search_questions`, `get_questions`, `upload_image` |
 | Grading | `list_pending_grades`, `submit_grades` |
 | Performance | `get_performance_summary`, `get_weak_areas` (calibrated mastery), `get_recommendations`, `get_study_tasks`, `get_recent_mistakes`, `get_coverage_gaps` |
-| Sessions | `create_quiz` |
+| Sessions | `create_quiz`, `create_practice_sets`, `list_practice_sets`, `update_practice_set`, `delete_practice_set` |
 | Prompts | `generate_from_source`, `generate_targeted_questions`, `grade_pending` |
 
 ### Tagging rules (enforced by the server)
@@ -86,6 +86,7 @@ Multiple choice (single and multiple answer), true/false, fill in the blank, clo
 - **Scheduling:** FSRS-6. The rating comes from correctness, speed against your usual time, confidence and hints.
 - **Schedule fitting:** Settings → *Schedule* fits the FSRS weights to your own reviews (needs 100 reviews spaced a day or more apart; 1,000+ is steadier). It shows prediction error on cards left out of the fit before you apply anything, and applying recomputes every card from its history. *Reset to defaults* undoes it.
 - **Calibration:** an Elo/IRT model updates your ability per tag (parents at half weight) and each question's difficulty after every graded answer. "Mastery" is the predicted chance of answering an average-difficulty question in that tag.
+- **Practice sets:** saved quiz definitions (mode, tags and/or fixed questions, size, time limit) listed by group on the *Practice sets* page; every start is a fresh run, so a mock test can be retaken as often as you like. Agents manage them with `create_practice_sets`, `list_practice_sets`, `update_practice_set` and `delete_practice_set`. A session's time limit runs from when it is first opened.
 - **Modes:** *Spaced review* (due + new), *Adaptive* (mix of due, weak and new, aiming at ~80% predicted success), *Weak areas* (lowest-mastery tags), *Practice* (weighted random), *Exam* (random sample spread across tags, no feedback until you submit, mark questions for review, then a full review screen; blank answers score zero). Any mode can have a time limit. Save any setup as a preset.
 - **Leeches:** a question forgotten 6 times (configurable) is flagged and leaves the queue until rewritten.
 - **Undo:** `z` reverts the last answer, including schedule and calibration.

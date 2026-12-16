@@ -186,6 +186,24 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX reward_events_undelivered ON reward_events(created_at) WHERE delivered_at IS NULL;
   `,
+  /* 4: practice sets, session clock starts when opened */ `
+  -- Saved quiz definitions, retaken as often as wanted: every start makes a fresh session from the definition.
+  CREATE TABLE practice_sets (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    group_name TEXT NOT NULL DEFAULT '',
+    description TEXT,
+    config TEXT NOT NULL,              -- JSON: mode, tag_ids, question_ids, limit, time_limit_s, types, difficulty
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL DEFAULT 'user',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX practice_sets_name ON practice_sets(group_name, name);
+  ALTER TABLE sessions ADD COLUMN practice_set_id INTEGER;   -- the set a session was started from
+  ALTER TABLE sessions ADD COLUMN opened_at INTEGER;         -- first time the session was loaded; timers run from here
+  CREATE INDEX sessions_practice_set ON sessions(practice_set_id) WHERE practice_set_id IS NOT NULL;
+  `,
 ];
 
 export function openDb(path = DEFAULT_DB_PATH): DB {

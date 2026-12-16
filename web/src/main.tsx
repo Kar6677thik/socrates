@@ -21,10 +21,13 @@ const Settings = lazy(() => import('./pages/Settings'));
 const Analytics = lazy(() => import('./pages/Analytics'));
 const Import = lazy(() => import('./pages/Import'));
 const StartSession = lazy(() => import('./pages/StartSession'));
+const PracticeSets = lazy(() => import('./pages/PracticeSets'));
+const StartPractice = lazy(() => import('./pages/StartPractice'));
 
 const NAV: { href: string; label: string; key: string; badge?: (h: Home) => number }[] = [
   { href: '/', label: 'Home', key: 'h' },
   { href: '/study', label: 'Study', key: 's' },
+  { href: '/practice', label: 'Practice sets', key: 'p' },
   { href: '/analytics', label: 'Analytics', key: 'y' },
   { href: '/library', label: 'Library', key: 'l' },
   { href: '/review', label: 'Drafts', key: 'd', badge: (h) => h.counts.drafts },
@@ -139,7 +142,7 @@ function Shell({ children }: { children: ReactNode }) {
       <Modal open={help} onClose={() => setHelp(false)} title="Keyboard shortcuts" wide>
         <div className="grid grid-cols-2 gap-x-10 gap-y-1 text-[13px]">
           {[
-            ['Command palette', 'Ctrl+K'], ['Go to page', 'g then h s y l d g t a ,'], ['Toggle theme', '\\'], ['Start recommended session (home)', 'Enter'],
+            ['Command palette', 'Ctrl+K'], ['Go to page', 'g then h s p y l d g t a ,'], ['Toggle theme', '\\'], ['Start recommended session (home)', 'Enter'],
             ['Search library', '/'], ['New question (library)', 'n'],
             ['— While studying —', ''], ['Pick option', '1–9'], ['True / false', 't  f'], ['Submit / next', 'Enter'],
             ['Submit written answer', 'Ctrl+Enter'], ['Reveal flashcard', 'Space'], ['Rate flashcard', '1–4'],
@@ -175,6 +178,8 @@ function Routes() {
           <Route path="/" component={HomePage} />
           <Route path="/study">{() => <StudyPage />}</Route>
           <Route path="/study/start" component={StartSession} />
+          <Route path="/practice" component={PracticeSets} />
+          <Route path="/practice/:id/start">{(p) => <StartPractice id={Number(p.id)} />}</Route>
           <Route path="/study/:id">{(p) => <StudyPage sessionId={Number(p.id)} />}</Route>
           <Route path="/library" component={Library} />
           <Route path="/library/new">{() => <Editor />}</Route>

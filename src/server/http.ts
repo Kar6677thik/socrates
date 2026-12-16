@@ -331,6 +331,16 @@ function uiServer(app: App, cfg: Config, deps: Deps): Hono {
   api.post('/attempts/:id/undo', (c) => c.json(app.study.undo(num(c.req.param('id')))));
   api.get('/recommendations', (c) => c.json(app.stats.recommendations()));
   api.get('/analytics', (c) => c.json(app.stats.analytics({ days: c.req.query('days') ? Number(c.req.query('days')) : undefined, tag: c.req.query('tag') || undefined })));
+  // ---- Practice sets: saved quiz definitions; every start makes a fresh session.
+  api.get('/practice-sets', (c) => c.json({ items: app.practice.list() }));
+  api.post('/practice-sets', async (c) => {
+    const b = await c.req.json();
+    return c.json({ results: app.practice.create(Array.isArray(b) ? b : b.items ?? [b], 'user') });
+  });
+  api.put('/practice-sets/order', async (c) => c.json({ items: app.practice.reorder((await c.req.json()).ids) }));
+  api.patch('/practice-sets/:id', async (c) => c.json(app.practice.update(num(c.req.param('id')), await c.req.json())));
+  api.delete('/practice-sets/:id', (c) => c.json(app.practice.delete(num(c.req.param('id')))));
+  api.post('/practice-sets/:id/start', (c) => c.json(app.practice.start(num(c.req.param('id')))));
   api.get('/presets', (c) => c.json(app.presets()));
   api.put('/presets', async (c) => c.json(app.savePresets(await c.req.json())));
   api.get('/grades/pending', (c) => c.json(app.study.pendingGrades(100)));

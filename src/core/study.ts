@@ -250,23 +250,32 @@ export class Study {
     return out;
   }
 
-  startSession(input: unknown) {
-    const c = SessionConfig.parse(input);
-    if (c.tag_ids?.length) {
-      const paths = c.tag_ids.map((id) => {
-        let t = this.db.prepare('SELECT path, merged_into_id FROM tags WHERE id = ?').get(id) as { path: string; merged_into_id: number | null } | undefined;
-        for (let hops = 0; t?.merged_into_id && hops < 10; hops++)
-          t = this.db.prepare('SELECT path, merged_into_id FROM tags WHERE id = ?').get(t.merged_into_id) as typeof t;
-        if (!t) throw new Error(`Tag ${id} not found.`);
-        return t.path;
-      });
-      c.tags = [...new Set([...(c.tags ?? []), ...paths])];
-      delete c.tag_ids;
-    }
+  /** Questions a config would draw from (before limit), e.g. to show a practice set's size. */
+  poolSize(input: unknown): number {
+    return this.pool(this.resolveTagIds(SessionConfig.parse(input))).length;
+  }
+
+  /** Tag ids (stable across renames; a merged tag counts as the tag it was merged into) become tag paths. */
+  private resolveTagIds(c: SessionConfig): SessionConfig {
+    if (!c.tag_ids?.length) return c;
+    const paths = c.tag_ids.map((id) => {
+      let t = this.db.prepare('SELECT path, merged_into_id FROM tags WHERE id = ?').get(id) as { path: string; merged_into_id: number | null } | undefined;
+      for (let hops = 0; t?.merged_into_id && hops < 10; hops++)
+        t = this.db.prepare('SELECT path, merged_into_id FROM tags WHERE id = ?').get(t.merged_into_id) as typeof t;
+      if (!t) throw new Error(`Tag ${id} not found.`);
+      return t.path;
+    });
+    const { tag_ids: _ids, ...rest } = c;
+    return { ...rest, tags: [...new Set([...(c.tags ?? []), ...paths])] };
+  }
+
+  startSession(input: unknown, opts: { practiceSetId?: number } = {}) {
+    let c = SessionConfig.parse(input);
+    c = this.resolveTagIds(c);
     const queue = this.buildQueue(c);
     const info = this.db
-      .prepare('INSERT INTO sessions(mode, config, queue, started_at) VALUES(?, ?, ?, ?)')
-      .run(c.mode, JSON.stringify(c), JSON.stringify(queue), now());
+      .prepare('INSERT INTO sessions(mode, config, queue, started_at, practice_set_id) VALUES(?, ?, ?, ?, ?)')
+      .run(c.mode, JSON.stringify(c), JSON.stringify(queue), now(), opts.practiceSetId ?? null);
     const qs = this.q.getMany(queue);
     return { session_id: Number(info.lastInsertRowid), mode: c.mode, time_limit_s: c.time_limit_s ?? null, questions: qs.map((x) => this.q.toPublic(x)) };
   }
@@ -275,12 +284,18 @@ export class Study {
   loadSession(id: number) {
     const s = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as any;
     if (!s) throw new Error(`Session ${id} not found.`);
+    // A time limit runs from the first time the session is opened, not from when it was created: a quiz an agent
+    // made days ago must not be "out of time" when it is finally started.
+    if (s.opened_at == null && !s.ended_at) {
+      s.opened_at = now();
+      this.db.prepare('UPDATE sessions SET opened_at = ? WHERE id = ? AND opened_at IS NULL').run(s.opened_at, id);
+    }
     const done = new Set((this.db.prepare('SELECT question_id FROM attempts WHERE session_id = ?').all(id) as { question_id: number }[]).map((r) => r.question_id));
     const queue = (JSON.parse(s.queue) as number[]).filter((qid) => !done.has(qid));
     const qs = this.q.getMany(queue).filter((q) => q.status === 'active');
     const cfg = JSON.parse(s.config);
     return {
-      session_id: id, mode: s.mode, answered: done.size, ended: !!s.ended_at, started_at: s.started_at,
+      session_id: id, mode: s.mode, answered: done.size, ended: !!s.ended_at, started_at: s.opened_at ?? s.started_at,
       time_limit_s: cfg.time_limit_s ?? null, questions: qs.map((x) => this.q.toPublic(x)),
     };
   }

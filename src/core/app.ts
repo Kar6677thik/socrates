@@ -5,13 +5,15 @@ import { Questions } from './questions.ts';
 import { Study } from './study.ts';
 import { Stats } from './stats.ts';
 import { Rewards } from './rewards.ts';
+import { PracticeSets } from './practice.ts';
 import { loadHistory, countReviews, currentWeights, validWeights, DEFAULT_WEIGHTS, MIN_REVIEWS } from './optimize.ts';
 
 export type Undo =
   | { kind: 'archive_questions'; ids: number[] }
   | { kind: 'restore_version'; id: number; version: number }
   | { kind: 'delete_tags'; ids: number[] }
-  | { kind: 'set_status'; items: { id: number; status: string }[] };
+  | { kind: 'set_status'; items: { id: number; status: string }[] }
+  | { kind: 'delete_practice_sets'; ids: number[] };
 
 export interface Preset {
   name: string;
@@ -27,6 +29,7 @@ export class App {
   study: Study;
   stats: Stats;
   rewards: Rewards;
+  practice: PracticeSets;
 
   constructor(path = DEFAULT_DB_PATH) {
     this.dbPath = path;
@@ -36,6 +39,7 @@ export class App {
     this.study = new Study(this.db, this.questions);
     this.stats = new Stats(this.db, this.tags);
     this.rewards = new Rewards(this.db);
+    this.practice = new PracticeSets(this.db, this.tags, this.study);
     try { backupIfDue(this.db, path); } catch { /* another process may hold the file; next run will retry */ }
   }
 
@@ -80,6 +84,12 @@ export class App {
       case 'restore_version': detail = this.questions.restore(u.id, u.version, 'user'); break;
       case 'delete_tags': detail = { deleted: [...u.ids].reverse().filter((id) => this.tags.deleteIfUnused(id)) }; break;
       case 'set_status': for (const it of u.items) this.questions.setStatus([it.id], it.status as any); detail = { restored: u.items.length }; break;
+      case 'delete_practice_sets': {
+        const gone = u.ids.filter((id) => this.db.prepare('SELECT 1 FROM practice_sets WHERE id = ?').get(id));
+        for (const id of gone) this.practice.delete(id);
+        detail = { deleted: gone };
+        break;
+      }
     }
     this.db.prepare('UPDATE audit_log SET reverted_at = ? WHERE id = ?').run(now(), auditId);
     return detail;
