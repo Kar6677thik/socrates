@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
  * The VM context only keeps honest code tidy (no `require` or `process` in scope); it is not a
  * security boundary, since one line escapes it. The boundary is the child process:
  * - Node's permission model with nothing granted: no file reads or writes, no child processes,
- *   no workers, no native addons;
+ *   no workers, no native addons, and no node:sqlite (it opens files without asking the permission model);
  * - an empty environment, so none of the server's settings or secrets;
  * - a 64 MB heap, a per-test timeout and a hard kill after 5 s;
  * - at most two runs at a time.
@@ -89,7 +89,8 @@ export function runJs(code: string, tests: TestCase[], fn = 'solution'): Promise
   return slot(() => new Promise<RunResult>((resolve) => {
     const fail = (error: string): RunResult => ({ results: tests.map((t) => ({ pass: false, hidden: t.hidden, error, ms: 0 })), passed: 0, total: tests.length, error, logs: [] });
     // --permission with no --allow-* flags: no fs, child processes, workers, addons or WASI.
-    const child = spawn(process.execPath, ['--permission', '--max-old-space-size=64', '--stack-size=984', '-e', WORKER], {
+    // The permission model does not cover node:sqlite, which opens files on its own, so that module is switched off.
+    const child = spawn(process.execPath, ['--permission', '--no-experimental-sqlite', '--max-old-space-size=64', '--stack-size=984', '-e', WORKER], {
       env: {}, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
     let out = '', err = '', settled = false;
