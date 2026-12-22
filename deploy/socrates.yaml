@@ -1,9 +1,10 @@
 # Socrates on Megatron (k3s). Runbook: docs/DEPLOY.md.
-#   :8080 ui   UI + API + owner login. tailscale serve svc:socrates -> https://socrates.tailf67d61.ts.net (tailnet only)
+#   :8080 ui   UI + API + owner login. tailscale serve svc:socrates -> https://socrates.TAILNET_NAME.ts.net (tailnet only)
 #   :8081 mcp  /mcp (Orbit Identity OAuth) + /.well-known/oauth-protected-resource only. cloudflared ->
 #              https://socrates-mcp.karthiksurkanti.in (path-filtered to exactly those paths)
 # Value to replace before applying:
 #   IMAGE_DIGEST    the digest deploy/import-image.sh printed
+#   TAILNET_NAME    the tailnet name, without .ts.net (kept out of this public repo)
 # Provisioned separately, never in this file:
 #   Secret    socrates-owner   keys "verifier" and "totp" (scripts/credentials.ts or Orbit.Credentials; not Orbit's own)
 #   ConfigMap socrates-jwks    key "jwks.json": Orbit Identity's public keys (curl https://auth.karthiksurkanti.in/.well-known/jwks)
@@ -81,9 +82,9 @@ spec:
             # 04:00 local. Node's bundled ICU has the zone data; the image needs no tzdata.
             - { name: TZ, value: Asia/Kolkata }
             # UI: exact Host allow-list (plus localhost for probes), unsafe requests must come from this origin.
-            - { name: SOCRATES_PUBLIC_ORIGIN, value: "https://socrates.tailf67d61.ts.net" }
+            - { name: SOCRATES_PUBLIC_ORIGIN, value: "https://socrates.TAILNET_NAME.ts.net" }
             # Links in MCP results open the tailnet UI.
-            - { name: SOCRATES_URL, value: "https://socrates.tailf67d61.ts.net" }
+            - { name: SOCRATES_URL, value: "https://socrates.TAILNET_NAME.ts.net" }
             # tailscale serve and cloudflared both run on the node and reach the pod from its cni0 address.
             - { name: SOCRATES_TRUSTED_PROXY, value: "10.42.0.1" }
             # MCP listener only: Orbit Hub calls :8081 in-cluster from a pod IP that changes on restart, so its
