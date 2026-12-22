@@ -313,6 +313,8 @@ function uiServer(app: App, cfg: Config, deps: Deps): Hono {
   // ---- Study
   api.post('/sessions', async (c) => c.json(app.study.startSession(await c.req.json())));
   api.get('/sessions/:id', (c) => c.json(app.study.loadSession(num(c.req.param('id')))));
+  /** A question just missed in this session, to ask once more; null when it should not be. */
+  api.post('/sessions/:id/again', async (c) => c.json({ question: app.study.again(num(c.req.param('id')), num((await c.req.json()).question_id)) }));
   api.post('/sessions/:id/end', (c) => c.json(app.study.endSession(num(c.req.param('id')))));
   api.post('/attempts', async (c) => c.json(await app.study.submitAsync(await c.req.json())));
   /** Run JavaScript code against a question's visible + hidden tests without recording an attempt. */

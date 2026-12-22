@@ -86,6 +86,8 @@ export interface PublicQuestion {
   group_id: string | null;
   tags: string[];
   version: number;
+  /** Why it was picked for this session. */
+  why?: { kind: string; text: string };
 }
 
 export interface Question {

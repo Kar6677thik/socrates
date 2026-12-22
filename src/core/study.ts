@@ -6,7 +6,8 @@ import { mixSeed } from './expr.ts';
 import { speechStats } from './words.ts';
 import { runJs, runSql, redact } from './coderun.ts';
 import { studyDay, endOfStudyDay, limits, review, deriveRating, baselineMs, cardRetrievability, fsrsDecay, loadCard, Rating } from './srs.ts';
-import { Engine, sigmoid, type EngineBefore } from './engine.ts';
+import { Engine, type EngineBefore } from './engine.ts';
+import { Picker, type Reason, type Why } from './picker.ts';
 import { getSetting } from './db.ts';
 
 export const MODES = ['srs', 'adaptive', 'weak', 'practice', 'exam'] as const;
@@ -15,9 +16,9 @@ export type Mode = (typeof MODES)[number];
 export const SessionConfig = z.object({
   /**
    * srs: due reviews + new within daily limits.
-   * adaptive: mixes due, weak and new, aiming for ~80% predicted success.
-   * weak: concentrates on the lowest-mastery tags.
-   * practice: weighted random sample.
+   * adaptive: past mistakes, due reviews, weak topics and hardly tested ones, in a fixed mix (see picker.ts).
+   * weak: mistakes and new questions in the weakest topics.
+   * practice: like adaptive with more new ground, and no daily limit on new questions.
    * exam: random sample spread across tags; no feedback until the end.
    */
   mode: z.enum(MODES).default('srs'),
@@ -69,81 +70,6 @@ export class Study {
     this.engine = new Engine(db);
   }
 
-  /**
-   * Score every candidate on a weighted mix and take the best:
-   *   due      overdue-ness (1 - recall probability), boosted when actually due
-   *   weak     low mastery of the question's weakest tag
-   *   target   predicted success close to 80% (hard enough to learn from, not hopeless)
-   *   novelty  never seen (capped by the daily new limit)
-   * Questions answered in the last 10 minutes are skipped.
-   */
-  private adaptiveQueue(pool: number[], c: SessionConfig, at: number): number[] {
-    const W = c.mode === 'weak' ? { due: 0.4, weak: 1.6, target: 0.6, novelty: 0.2 } : { due: 1.0, weak: 0.6, target: 0.8, novelty: 0.5 };
-    const inPool = idSet(this.db, 'pool_ids', pool);
-    const cards = new Map(
-      (this.db.prepare(`SELECT question_id, card, due FROM srs_cards WHERE question_id IN (${inPool})`).all() as { question_id: number; card: string; due: number }[]).map((r) => [r.question_id, r]),
-    );
-    const recent = new Set((this.db.prepare(`SELECT DISTINCT question_id FROM attempts WHERE answered_at > ?`).all(at - 600_000) as { question_id: number }[]).map((r) => r.question_id));
-    const p = this.engine.predictMany(pool);
-    const mastery = this.engine.mastery();
-    const leafTags = new Map<number, number[]>();
-    for (const r of this.db.prepare(`SELECT question_id, tag_id FROM question_tags WHERE question_id IN (${inPool})`).all() as { question_id: number; tag_id: number }[])
-      leafTags.set(r.question_id, [...(leafTags.get(r.question_id) ?? []), r.tag_id]);
-    const horizon = endOfStudyDay(at);
-    const decayW = fsrsDecay(this.db);
-    let newLeft = Math.max(0, limits(this.db).new_per_day - this.todayCounts(at).new_seen);
-    const scored = pool
-      .filter((id) => !recent.has(id))
-      .map((id) => {
-        const card = cards.get(id);
-        const r = card ? cardRetrievability(JSON.parse(card.card), at, decayW) : 0;
-        const due = card ? (card.due <= horizon ? 1 + (1 - r) : (1 - r) * 0.5) : 0;
-        const tagMastery = (leafTags.get(id) ?? []).map((t) => mastery.get(t)).filter((m) => m && m.n >= 3).map((m) => m!.mastery);
-        const weak = tagMastery.length ? 1 - Math.min(...tagMastery) : 0.4;
-        const pred = p.get(id) ?? 0.5;
-        const target = 1 - Math.min(1, Math.abs(pred - 0.8) / 0.4);
-        const novelty = card ? 0 : 1;
-        return { id, isNew: !card, score: W.due * due + W.weak * weak + W.target * target + W.novelty * novelty + Math.random() * 0.15 };
-      })
-      .sort((a, b) => b.score - a.score);
-    const out: number[] = [];
-    for (const s of scored) {
-      if (out.length >= (c.limit ?? 20)) break;
-      if (s.isNew) { if (newLeft <= 0 || c.include_new === false) continue; newLeft--; }
-      out.push(s.id);
-    }
-    return this.interleave(out);
-  }
-
-  /** Exam blueprint: round-robin over primary tags so every topic is represented, random within each. */
-  private examQueue(pool: number[], limit: number): number[] {
-    const rows = this.db
-      // Flashcards are self-rated, so they don't belong in an exam.
-      .prepare(`SELECT q.id, (SELECT MIN(tag_id) FROM question_tags WHERE question_id = q.id) tag FROM questions q WHERE q.id IN (${idSet(this.db, 'pool_ids', pool)}) AND q.type != 'flashcard'`)
-      .all() as { id: number; tag: number }[];
-    const buckets = new Map<number, number[]>();
-    for (const r of rows.sort(() => Math.random() - 0.5)) buckets.set(r.tag, [...(buckets.get(r.tag) ?? []), r.id]);
-    const lists = [...buckets.values()].sort(() => Math.random() - 0.5);
-    const out: number[] = [];
-    for (let i = 0; out.length < limit && lists.some((l) => l.length > i); i++)
-      for (const l of lists) if (l[i] !== undefined && out.length < limit) out.push(l[i]);
-    return out.sort(() => Math.random() - 0.5);
-  }
-
-  /** Weakest tags (lowest mastery with enough evidence) as paths. */
-  weakestTagPaths(n = 3): string[] {
-    // Leaf tags only (parents just average their children), below 65% mastery; else the single weakest.
-    const rows = this.db
-      .prepare(
-        `SELECT t.path, a.theta FROM ability a JOIN tags t ON t.id = a.tag_id
-         WHERE t.merged_into_id IS NULL AND a.n >= 3 AND NOT EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = t.id AND c.merged_into_id IS NULL)
-         ORDER BY a.theta ASC`,
-      )
-      .all() as { path: string; theta: number }[];
-    const weak = rows.filter((r) => sigmoid(r.theta) < 0.65).slice(0, n);
-    return (weak.length ? weak : rows.slice(0, 1)).map((r) => r.path);
-  }
-
   /** Active, unflagged question ids matching the filters. */
   private pool(c: SessionConfig): number[] {
     const where = [`q.status = 'active'`, 'q.flagged_reason IS NULL'];
@@ -175,50 +101,43 @@ export class Study {
     return { reviews: r.reviews, new_seen: r.new_seen ?? 0 };
   }
 
-  /** Build the ordered question queue for a session. */
-  buildQueue(c: SessionConfig, at = now()): number[] {
+  /** Build the ordered question queue for a session, and why each question is in it. */
+  buildQueue(c: SessionConfig, at = now()): { ids: number[]; why: Record<number, Why> } {
+    const picker = new Picker(this.db, at);
     if (c.mode === 'weak' && !c.tags?.length && !c.question_ids?.length) {
-      const weakest = this.weakestTagPaths(5);
+      const weakest = picker.weakest(5);
       if (weakest.length) c = { ...c, tags: weakest };
     }
     const pool = this.pool(c);
-    if (!pool.length) return [];
-    if (c.mode === 'adaptive' || c.mode === 'weak') return this.adaptiveQueue(pool, c, at);
-    if (c.mode === 'exam') return this.examQueue(pool, c.limit ?? 30);
-    const inPool = idSet(this.db, 'pool_ids', pool);
-    if (c.mode === 'practice') {
-      const stats = new Map(
-        (this.db
-          .prepare(`SELECT question_id, COUNT(*) n, AVG(score) acc FROM attempts WHERE question_id IN (${inPool}) AND score IS NOT NULL GROUP BY question_id`)
-          .all() as { question_id: number; n: number; acc: number }[]).map((r) => [r.question_id, r]),
-      );
-      const scored = pool.map((id) => {
-        const s = stats.get(id);
-        const weight = Math.random() + (s ? (1 - s.acc) * 0.6 : 0.35);
-        return { id, weight };
-      });
-      scored.sort((a, b) => b.weight - a.weight);
-      return this.interleave(scored.slice(0, c.limit ?? 20).map((s) => s.id));
+    if (!pool.length) return { ids: [], why: {} };
+    const all = picker.candidates(pool);
+    if (c.mode === 'exam') {
+      // Flashcards are self-rated, so they don't belong in an exam. No reasons either: they would give things away.
+      const cards = new Set((this.db.prepare(`SELECT id FROM questions WHERE type = 'flashcard'`).all() as { id: number }[]).map((r) => r.id));
+      return { ids: picker.exam(all.filter((x) => !cards.has(x.id)), c.limit ?? 30), why: {} };
+    }
+    const why: Record<number, Why> = Object.fromEntries(all.map((x) => [x.id, { kind: x.reason, text: x.text }]));
+    const done = (ids: number[]) => {
+      const q = this.interleave(ids, (id) => picker.topic(id));
+      return { ids: q, why: Object.fromEntries(q.map((id) => [id, why[id]])) };
+    };
+    const newLeft = c.include_new === false ? 0 : Math.max(0, limits(this.db).new_per_day - this.todayCounts(at).new_seen);
+    if (c.mode !== 'srs') {
+      // Just answered: too fresh to be worth asking again.
+      const recent = new Set((this.db.prepare('SELECT DISTINCT question_id FROM attempts WHERE answered_at > ?').all(at - 600_000) as { question_id: number }[]).map((r) => r.question_id));
+      const limit = c.limit ?? 20;
+      if (c.mode === 'practice') {
+        for (const x of all) if (recent.has(x.id)) { x.reason = 'extra'; x.score = -1; }
+        return done(picker.choose(all, 'practice', limit, { newLeft: c.include_new === false ? 0 : Infinity }).map((x) => x.id));
+      }
+      return done(picker.choose(all.filter((x) => !recent.has(x.id)), c.mode, limit, { newLeft }).map((x) => x.id));
     }
     // SRS: due reviews (lowest recall probability first), then new questions within today's limits.
-    const lim = limits(this.db);
-    const today = this.todayCounts(at);
     const horizon = endOfStudyDay(at);
-    const decayW = fsrsDecay(this.db);
-    const due = (this.db
-      .prepare(`SELECT question_id, card FROM srs_cards WHERE due <= ? AND question_id IN (${inPool})`)
-      .all(horizon) as { question_id: number; card: string }[])
-      .map((r) => ({ id: r.question_id, r: cardRetrievability(JSON.parse(r.card), at, decayW) }))
-      .sort((a, b) => a.r - b.r)
-      .slice(0, Math.max(0, lim.reviews_per_day - today.reviews))
-      .map((r) => r.id);
-    let fresh: number[] = [];
-    if (c.include_new !== false) {
-      const newLeft = Math.max(0, lim.new_per_day - today.new_seen);
-      fresh = (this.db
-        .prepare(`SELECT id FROM questions WHERE id IN (${inPool}) AND id NOT IN (SELECT question_id FROM srs_cards) ORDER BY difficulty, created_at LIMIT ?`)
-        .all(newLeft) as { id: number }[]).map((r) => r.id);
-    }
+    const dueIds = new Set((this.db.prepare(`SELECT question_id FROM srs_cards WHERE due <= ?`).all(horizon) as { question_id: number }[]).map((r) => r.question_id));
+    const lim = limits(this.db);
+    const due = all.filter((x) => dueIds.has(x.id)).sort((a, b) => a.recall - b.recall).slice(0, Math.max(0, lim.reviews_per_day - this.todayCounts(at).reviews)).map((x) => x.id);
+    const fresh = picker.choose(all.filter((x) => !x.seen && !dueIds.has(x.id)), 'new', newLeft, { fill: false }).map((x) => x.id);
     // Spread new questions through the reviews (one every ~4).
     const out: number[] = [];
     let i = 0, j = 0;
@@ -226,19 +145,14 @@ export class Study {
       if (j < fresh.length && (i >= due.length || (out.length + 1) % 4 === 0)) out.push(fresh[j++]);
       else out.push(due[i++]);
     }
-    return this.interleave(c.limit ? out.slice(0, c.limit) : out);
+    return done(c.limit ? out.slice(0, c.limit) : out);
   }
 
-  /** Reorder so that questions sharing a group or primary tag are not back to back (best effort). */
-  interleave(ids: number[]): number[] {
+  /** Reorder so that questions sharing a group or topic are not back to back (best effort). */
+  interleave(ids: number[], topic: (id: number) => number | undefined): number[] {
     if (ids.length < 3) return ids;
     const meta = new Map(
-      (this.db
-        .prepare(
-          `SELECT q.id, q.group_id, (SELECT MIN(tag_id) FROM question_tags WHERE question_id = q.id) AS tag
-           FROM questions q WHERE q.id IN (${ids.join(',')})`,
-        )
-        .all() as { id: number; group_id: string | null; tag: number | null }[]).map((r) => [r.id, r]),
+      (this.db.prepare(`SELECT id, group_id FROM questions WHERE id IN (${ids.join(',')})`).all() as { id: number; group_id: string | null }[]).map((r) => [r.id, { ...r, tag: topic(r.id) }]),
     );
     const rest = [...ids];
     const out: number[] = [];
@@ -277,13 +191,30 @@ export class Study {
   startSession(input: unknown, opts: { practiceSetId?: number } = {}) {
     let c = SessionConfig.parse(input);
     c = this.resolveTagIds(c);
-    const queue = this.buildQueue(c);
+    const { ids: queue, why } = this.buildQueue(c);
     const info = this.db
-      .prepare('INSERT INTO sessions(mode, config, queue, started_at, practice_set_id) VALUES(?, ?, ?, ?, ?)')
-      .run(c.mode, JSON.stringify(c), JSON.stringify(queue), now(), opts.practiceSetId ?? null);
+      .prepare('INSERT INTO sessions(mode, config, queue, why, started_at, practice_set_id) VALUES(?, ?, ?, ?, ?, ?)')
+      .run(c.mode, JSON.stringify(c), JSON.stringify(queue), JSON.stringify(why), now(), opts.practiceSetId ?? null);
+    const mix: Partial<Record<Reason, number>> = {};
+    for (const w of Object.values(why)) mix[w.kind] = (mix[w.kind] ?? 0) + 1;
     const qs = this.q.getMany(queue);
     const sid = Number(info.lastInsertRowid);
-    return { session_id: sid, mode: c.mode, time_limit_s: c.time_limit_s ?? null, questions: qs.map((x) => this.q.toPublic(x, runSeed(sid, x.id))) };
+    return { session_id: sid, mode: c.mode, time_limit_s: c.time_limit_s ?? null, mix, questions: qs.map((x) => ({ ...this.q.toPublic(x, runSeed(sid, x.id)), why: why[x.id] })) };
+  }
+
+  /**
+   * A question missed in this session, to try once more a few questions later. Not in an exam, nor in practice, which
+   * is for covering ground. Questions with changing numbers get new ones. Null when there is nothing to retry.
+   */
+  again(sessionId: number, questionId: number) {
+    const s = this.db.prepare('SELECT mode FROM sessions WHERE id = ?').get(sessionId) as { mode: Mode } | undefined;
+    if (!s) throw new Error(`Session ${sessionId} not found.`);
+    if (s.mode === 'exam' || s.mode === 'practice') return null;
+    const tries = this.db.prepare('SELECT score FROM attempts WHERE session_id = ? AND question_id = ?').all(sessionId, questionId) as { score: number | null }[];
+    const q = this.q.get(questionId);
+    if (tries.length !== 1 || tries[0].score === null || tries[0].score >= 0.5 || q?.status !== 'active' || q.flagged_reason) return null;
+    const why: Why = { kind: 'again', text: 'Missed a moment ago: once more' };
+    return { ...this.q.toPublic(q, mixSeed(runSeed(sessionId, questionId), 1)), why };
   }
 
   /** Remaining (unanswered) questions of an existing session, e.g. one an agent created. */
@@ -300,9 +231,11 @@ export class Study {
     const queue = (JSON.parse(s.queue) as number[]).filter((qid) => !done.has(qid));
     const qs = this.q.getMany(queue).filter((q) => q.status === 'active');
     const cfg = JSON.parse(s.config);
+    const why = JSON.parse(s.why ?? '{}');
+    const retries = s.ended_at ? [] : [...done].map((qid) => this.again(id, qid)).filter((x) => x !== null);
     return {
       session_id: id, mode: s.mode, answered: done.size, ended: !!s.ended_at, started_at: s.opened_at ?? s.started_at,
-      time_limit_s: cfg.time_limit_s ?? null, questions: qs.map((x) => this.q.toPublic(x, runSeed(id, x.id))),
+      time_limit_s: cfg.time_limit_s ?? null, questions: [...qs.map((x) => ({ ...this.q.toPublic(x, runSeed(id, x.id)), why: why[x.id] as Why | undefined })), ...retries],
     };
   }
 
@@ -314,7 +247,7 @@ export class Study {
   sessionSummary(id: number) {
     return this.db
       .prepare(
-        `SELECT COUNT(*) AS answered, SUM(is_correct) AS correct, AVG(score) AS avg_score, SUM(time_ms) AS time_ms,
+        `SELECT SUM(retry = 0) AS answered, SUM(CASE WHEN retry = 0 THEN is_correct END) AS correct, AVG(CASE WHEN retry = 0 THEN score END) AS avg_score, SUM(time_ms) AS time_ms,
            SUM(CASE WHEN grade_status = 'pending' THEN 1 ELSE 0 END) AS pending
          FROM attempts WHERE session_id = ?`,
       )
@@ -389,14 +322,19 @@ export class Study {
       let rating: number | null = null;
       let srs: ReturnType<typeof review> | null = null;
       let leech = false;
+      // A second try in the same session, minutes after seeing the answer, says little: it never moves mastery.
+      const retry = a.session_id != null && !!this.db.prepare('SELECT 1 FROM attempts WHERE session_id = ? AND question_id = ? LIMIT 1').get(a.session_id, q.id);
       if (score !== null) {
         rating = q.type === 'flashcard' && a.self_rating
           ? a.self_rating
           : deriveRating({ score, time_ms: a.time_ms, confidence: a.confidence, hints_used: a.hints_used, baseline_ms: baselineMs(this.db, q.id, q.type) });
+        if (retry) rating = Math.min(rating, 3);
         srs = review(this.db, q.id, rating as any, at);
-        const e = this.engine.update(q.id, score);
-        pPred = e.p;
-        engineBefore = e.before;
+        if (!retry) {
+          const e = this.engine.update(q.id, score);
+          pPred = e.p;
+          engineBefore = e.before;
+        }
         leech = this.checkLeech(q.id);
       }
       const shown = new Date(a.shown_at);
@@ -404,14 +342,14 @@ export class Study {
         .prepare(
           `INSERT INTO attempts(question_id, question_version, session_id, response, is_correct, score, grade_status, confidence,
              hints_used, time_ms, first_input_ms, answer_changes, shown_at, answered_at, local_hour, weekday, study_day, rating, srs_before,
-             r_pred, p_pred, elapsed_days, engine_before)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+             r_pred, p_pred, elapsed_days, engine_before, retry)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           q.id, q.version, a.session_id ?? null, JSON.stringify(resp.data), correct === null ? null : correct ? 1 : 0, score, gradeStatus,
           a.confidence ?? null, a.hints_used, a.time_ms, a.first_input_ms ?? null, a.answer_changes, a.shown_at, at,
           shown.getHours(), shown.getDay(), studyDay(a.shown_at), rating, srs?.before ?? null,
-          rPred, pPred, elapsedDays, engineBefore ? JSON.stringify(engineBefore) : null,
+          rPred, pPred, elapsedDays, engineBefore ? JSON.stringify(engineBefore) : null, retry ? 1 : 0,
         );
       const attemptId = Number(info.lastInsertRowid);
       if (a.events?.length) {
@@ -502,9 +440,10 @@ export class Study {
       // Calibration: from the priors, every remaining graded answer in order.
       this.db.prepare('DELETE FROM ability').run();
       this.db.prepare('UPDATE questions SET irt_b = NULL, irt_n = 0').run();
-      const all = this.db.prepare('SELECT id, question_id, score FROM attempts WHERE score IS NOT NULL ORDER BY answered_at, id').all() as { id: number; question_id: number; score: number }[];
+      const all = this.db.prepare('SELECT id, question_id, score, retry FROM attempts WHERE score IS NOT NULL ORDER BY answered_at, id').all() as { id: number; question_id: number; score: number; retry: number }[];
       const set = this.db.prepare('UPDATE attempts SET p_pred = ?, engine_before = ? WHERE id = ?');
       for (const a of all) {
+        if (a.retry) { set.run(this.engine.predict(a.question_id), null, a.id); continue; }
         const e = this.engine.update(a.question_id, a.score);
         set.run(e.p, JSON.stringify(e.before), a.id);
       }
@@ -523,7 +462,8 @@ export class Study {
         .prepare('INSERT INTO grades(attempt_id, score, feedback, rubric_scores, grader, created_at) VALUES(?,?,?,?,?,?)')
         .run(attemptId, score, g.feedback ?? null, g.rubric_scores === undefined ? null : JSON.stringify(g.rubric_scores), g.grader, now());
       const wasPending = a.grade_status === 'pending';
-      const rating = deriveRating({ score, time_ms: a.time_ms, confidence: a.confidence, hints_used: a.hints_used, baseline_ms: baselineMs(this.db, q.id, q.type) });
+      const derived = deriveRating({ score, time_ms: a.time_ms, confidence: a.confidence, hints_used: a.hints_used, baseline_ms: baselineMs(this.db, q.id, q.type) });
+      const rating = (a.retry ? Math.min(derived, 3) : derived) as typeof derived;
       // Only move the schedule if no newer graded attempt exists for this question.
       const newer = this.db.prepare(`SELECT 1 FROM attempts WHERE question_id = ? AND id > ? AND rating IS NOT NULL LIMIT 1`).get(q.id, attemptId);
       let srsBefore = a.srs_before;
@@ -538,11 +478,13 @@ export class Study {
       }
       let engineBefore = a.engine_before;
       if (wasPending) {
-        const e = this.engine.update(q.id, score);
-        engineBefore = JSON.stringify(e.before);
-        this.db.prepare('UPDATE attempts SET p_pred = ? WHERE id = ?').run(e.p, attemptId);
+        if (!a.retry) {
+          const e = this.engine.update(q.id, score);
+          engineBefore = JSON.stringify(e.before);
+          this.db.prepare('UPDATE attempts SET p_pred = ? WHERE id = ?').run(e.p, attemptId);
+        }
         this.checkLeech(q.id);
-      } else this.engine.adjust(q.id, score - (a.score ?? 0));
+      } else if (!a.retry) this.engine.adjust(q.id, score - (a.score ?? 0));
       this.db.prepare('UPDATE attempts SET engine_before = ? WHERE id = ?').run(engineBefore, attemptId);
       this.db
         .prepare(`UPDATE attempts SET score = ?, is_correct = ?, grade_status = ?, rating = ?, srs_before = ? WHERE id = ?`)

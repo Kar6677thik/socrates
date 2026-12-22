@@ -38,7 +38,7 @@ export class Stats {
     const due = (this.db.prepare(`SELECT COUNT(*) n FROM srs_cards c JOIN questions q ON q.id = c.question_id WHERE ${active} AND c.due <= ?`).get(endOfStudyDay(at)) as { n: number }).n;
     const unseen = (this.db.prepare(`SELECT COUNT(*) n FROM questions q WHERE ${active} AND q.id NOT IN (SELECT question_id FROM srs_cards)`).get() as { n: number }).n;
     const today = this.db
-      .prepare(`SELECT COUNT(*) n, AVG(score) acc, SUM(time_ms) t, SUM(CASE WHEN srs_before IS NULL AND rating IS NOT NULL THEN 1 ELSE 0 END) fresh FROM attempts WHERE study_day = ?`)
+      .prepare(`SELECT COUNT(*) n, AVG(CASE WHEN retry = 0 THEN score END) acc, SUM(time_ms) t, SUM(CASE WHEN srs_before IS NULL AND rating IS NOT NULL THEN 1 ELSE 0 END) fresh FROM attempts WHERE study_day = ?`)
       .get(day) as { n: number; acc: number | null; t: number | null; fresh: number | null };
     const counts = this.db
       .prepare(
@@ -52,7 +52,7 @@ export class Stats {
       .get() as Record<string, number>;
     const since = at - 120 * 864e5;
     const calendar = this.db
-      .prepare(`SELECT study_day day, COUNT(*) n, AVG(score) acc FROM attempts WHERE answered_at >= ? GROUP BY study_day ORDER BY study_day`)
+      .prepare(`SELECT study_day day, COUNT(*) n, AVG(CASE WHEN retry = 0 THEN score END) acc FROM attempts WHERE answered_at >= ? GROUP BY study_day ORDER BY study_day`)
       .all(since);
     return {
       due,
@@ -95,7 +95,7 @@ export class Stats {
       const ids = this.tags.descendantIds(r.tag_id);
       tagFilter = `AND a.question_id IN (SELECT question_id FROM question_tags WHERE tag_id IN (${ids.join(',')}))`;
     }
-    const base = `FROM attempts a JOIN questions q ON q.id = a.question_id WHERE a.score IS NOT NULL AND a.answered_at >= ? ${tagFilter}`;
+    const base = `FROM attempts a JOIN questions q ON q.id = a.question_id WHERE a.score IS NOT NULL AND a.retry = 0 AND a.answered_at >= ? ${tagFilter}`;
     const overall = this.db
       .prepare(
         `SELECT COUNT(*) attempts, AVG(a.score) accuracy, AVG(a.time_ms) avg_ms, AVG(a.hints_used > 0) hint_rate,
@@ -169,8 +169,8 @@ export class Stats {
     const rows = this.db
       .prepare(
         `SELECT t.id, t.path, t.name, a.theta, a.n,
-           (SELECT AVG(x.score) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL AND x.answered_at >= ?) recent_acc,
-           (SELECT AVG(x.score) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL AND x.answered_at >= ? AND x.answered_at < ?) prior_acc,
+           (SELECT AVG(x.score) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL AND x.retry = 0 AND x.answered_at >= ?) recent_acc,
+           (SELECT AVG(x.score) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL AND x.retry = 0 AND x.answered_at >= ? AND x.answered_at < ?) prior_acc,
            (SELECT AVG(x.time_ms) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL) avg_ms,
            (SELECT COUNT(*) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.is_correct = 0 AND x.confidence >= 3 AND x.answered_at >= ?) confident_wrong,
            NOT EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = t.id AND c.merged_into_id IS NULL) leaf
@@ -312,7 +312,7 @@ export class Stats {
       const r = this.tags.resolve(opts.tag);
       if (r.tag_id) filter = `AND a.question_id IN (SELECT question_id FROM question_tags WHERE tag_id IN (${this.tags.descendantIds(r.tag_id).join(',')}))`;
     }
-    const base = `FROM attempts a JOIN questions q ON q.id = a.question_id WHERE a.score IS NOT NULL AND a.answered_at >= ${since} ${filter}`;
+    const base = `FROM attempts a JOIN questions q ON q.id = a.question_id WHERE a.score IS NOT NULL AND a.retry = 0 AND a.answered_at >= ${since} ${filter}`;
     const all = <T,>(sql: string) => this.db.prepare(sql).all() as T[];
     const r3 = (x: number | null) => (x == null ? null : +x.toFixed(3));
     const totals = this.db.prepare(`SELECT COUNT(*) n, AVG(a.score) acc, SUM(a.time_ms) time_ms, COUNT(DISTINCT a.study_day) days, AVG(a.hints_used > 0) hint_rate ${base}`).get() as any;

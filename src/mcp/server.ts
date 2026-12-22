@@ -611,7 +611,7 @@ export function buildMcpServer(app: App, opts: { fallbackClient?: string; scopes
     {
       title: 'Create quiz',
       description:
-        'Create a study session and return a link the user can open. Modes: "srs" = due reviews + new; "adaptive" (default) = mix of due, weak and new aimed at ~80% predicted success; "weak" = concentrate on lowest-mastery tags; "practice" = weighted random sample; "exam" = random sample spread across tags, no feedback until the end. time_limit_s adds a countdown to any mode.',
+        'Create a study session and return a link the user can open. Modes: "srs" = due reviews + new; "adaptive" (default) = past mistakes and lucky guesses, due reviews, weak topics and hardly tested ones; "weak" = mistakes and new questions in the weakest topics; "practice" = like adaptive with more new ground and no daily limit on new questions; "exam" = fair sample across topics, no feedback until the end. In srs, adaptive and weak, a missed question comes back once a few questions later. The returned mix counts why questions were picked (fix, due, weak, explore, stretch, extra). time_limit_s adds a countdown to any mode.',
       inputSchema: {
         mode: z.enum(['srs', 'adaptive', 'weak', 'practice', 'exam']).optional(),
         time_limit_s: z.number().int().min(30).max(21600).optional(),
@@ -624,7 +624,7 @@ export function buildMcpServer(app: App, opts: { fallbackClient?: string; scopes
     },
     write('create_quiz', (args: any) => {
       const s = app.study.startSession({ mode: 'adaptive', ...args });
-      return { result: { session_id: s.session_id, questions: s.questions.length, url: links.session(s.session_id) } };
+      return { result: { session_id: s.session_id, questions: s.questions.length, mix: s.mix, url: links.session(s.session_id) } };
     }),
   );
 
