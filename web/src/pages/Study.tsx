@@ -7,7 +7,7 @@ import { Button, Chip, Kbd, Segmented, Field, Modal, toast, Card, SourceLine } f
 import { TagInput } from '../components/TagInput';
 import { startSession } from './Home';
 import Exam from './Exam';
-import { AnswerInput, answerKeys, emptyAnswer, hasAnswer, toResponse, numberBlanks, TEXT_TYPES, MULTILINE, type Answer, type SetAnswer } from '../components/answers';
+import { AnswerInput, answerKeys, emptyAnswer, hasAnswer, toResponse, displayPrompt, TEXT_TYPES, MULTILINE, type Answer, type SetAnswer } from '../components/answers';
 
 export default function StudyPage({ sessionId }: { sessionId?: number }) {
   return sessionId ? <Runner key={sessionId} sessionId={sessionId} /> : <Builder />;
@@ -17,10 +17,10 @@ export default function StudyPage({ sessionId }: { sessionId?: number }) {
 
 const MODE_HELP: Record<Mode, string> = {
   srs: 'Questions due today, lowest recall first, plus new questions within your daily limit.',
-  adaptive: 'A mix of due, weak and new questions, picked so you get about 80% right: hard enough to learn from.',
-  weak: 'Concentrates on your lowest-mastery tags. Leave tags empty to let the engine pick them.',
-  practice: 'A sample weighted toward questions you miss and ones you have not seen.',
-  exam: 'A random sample spread across your tags. No feedback until you submit; review everything at the end.',
+  adaptive: 'Past mistakes and lucky guesses, due reviews, weak topics, and topics you have hardly tried, mixed for you.',
+  weak: 'Your mistakes and new questions in your weakest topics. Leave tags empty to have the topics picked for you.',
+  practice: 'Like Adaptive, with more new ground and no daily limit on new questions.',
+  exam: 'A fair sample across your topics. No feedback until you submit; review everything at the end.',
 };
 
 interface Preset { name: string; config: Record<string, any> }
@@ -192,6 +192,10 @@ function Runner({ sessionId }: { sessionId: number }) {
   return <Practice session={data} />;
 }
 
+/** Other questions between a miss and its second try. */
+const RETRY_AFTER = 4;
+const isRetry = (q: PublicQuestion) => q.why?.kind === 'again';
+
 function Practice({ session }: { session: SessionData }) {
   const [, nav] = useLocation();
   const sessionId = session.session_id;
@@ -218,10 +222,26 @@ function Practice({ session }: { session: SessionData }) {
   const undo = async (attemptId: number, stepBack: boolean) => {
     try {
       await api.post(`/attempts/${attemptId}/undo`);
-      if (stepBack) { setDone((d) => d.slice(0, -1)); setIdx((i) => i - 1); }
+      if (stepBack) {
+        const last = done[done.length - 1];
+        setDone((d) => d.slice(0, -1));
+        // The miss is gone, so its second try goes too.
+        if (!isRetry(last.q)) setQueue((qs) => qs.filter((x, i) => i < idx || !(isRetry(x) && x.id === last.q.id)));
+        setIdx((i) => i - 1);
+      }
       setMount((m) => m + 1);
       toast('Answer undone');
     } catch (e: any) { toast(e.message, 'bad'); }
+  };
+
+  /** Next question. A miss comes back once, a few questions later. */
+  const advance = async (d: Done) => {
+    let again: PublicQuestion | null = null;
+    if (!isRetry(d.q) && d.result.score !== null && d.result.score < 0.5)
+      again = await api.post<{ question: PublicQuestion | null }>(`/sessions/${sessionId}/again`, { question_id: d.q.id }).then((r) => r.question).catch(() => null);
+    if (again) setQueue((qs) => [...qs.slice(0, idx + 1 + RETRY_AFTER), again, ...qs.slice(idx + 1 + RETRY_AFTER)]);
+    setDone((x) => [...x, d]);
+    setIdx((i) => i + 1);
   };
 
   if (finished || idx >= queue.length) return <Summary done={done} onFinish={finish} finished={finished} />;
@@ -229,7 +249,7 @@ function Practice({ session }: { session: SessionData }) {
   const q = queue[idx];
   return (
     <Question
-      key={`${q.id}-${idx}-${mount}`}
+      key={`${q.id}-${idx}-${mount}-${q.why?.kind}`}
       q={q}
       sessionId={sessionId}
       position={idx}
@@ -237,8 +257,11 @@ function Practice({ session }: { session: SessionData }) {
       deadline={deadline}
       onUndo={(attemptId) => undo(attemptId, false)}
       onUndoPrevious={done.length ? () => undo(done[done.length - 1].result.attempt_id, true) : undefined}
-      onDone={(d) => { setDone((x) => [...x, d]); setIdx((i) => i + 1); }}
-      onSkip={() => { setQueue((qs) => [...qs, qs[idx]]); setIdx((i) => i + 1); }}
+      onDone={advance}
+      onSkip={() => {
+        // Skipping a second try drops it.
+        if (isRetry(q)) { setQueue((qs) => qs.filter((_, i) => i !== idx)); return; }
+        setQueue((qs) => [...qs, qs[idx]]); setIdx((i) => i + 1); }}
       onDrop={() => { setQueue((qs) => qs.filter((_, i) => i !== idx)); }}
       onExit={() => (done.length ? finish() : nav('/'))}
     />
@@ -292,6 +315,8 @@ function Question({
   const [flagOpen, setFlagOpen] = useState(false);
   const [, tick] = useState(0);
   const firstField = useRef<any>(null);
+  /** Moving on already, so a second Enter must not count the answer twice. */
+  const leaving = useRef(false);
 
   const set: SetAnswer = (patch, kind, data) => {
     setA((prev) => ({ ...prev, ...patch }));
@@ -309,7 +334,7 @@ function Question({
   }, [q]);
 
   const ready = hasAnswer(q, a);
-  const selfGradable = (q.type === 'short_answer' || (q.type === 'code' && !q.spec.auto)) && result?.grade_status === 'pending';
+  const selfGradable = result?.grade_status === 'pending';
 
   const submit = async (extra: { self_rating?: number } = {}) => {
     if (busy || result) return;
@@ -334,7 +359,8 @@ function Question({
   };
 
   const next = () => {
-    if (!result) return;
+    if (!result || leaving.current) return;
+    leaving.current = true;
     onDone({ q, result: selfGraded !== null ? { ...result, score: selfGraded, grade_status: 'self' } : result, time_ms: tr.activeMs() });
   };
 
@@ -348,7 +374,7 @@ function Question({
 
   const hint = async () => {
     if (result || hints.length >= q.hints) return;
-    const r = await api.get<{ hint: string }>(`/questions/${q.id}/hint/${hints.length}`);
+    const r = await api.get<{ hint: string }>(`/questions/${q.id}/hint/${hints.length}${q.spec.seed === undefined ? '' : `?seed=${q.spec.seed}`}`);
     setHints((h) => [...h, r.hint]);
     tr.log('hint', hints.length);
   };
@@ -412,11 +438,12 @@ function Question({
           <span>{q.tags.map((t) => tagLabel(t, names)).join(', ')}</span>
           <span className="ml-auto">difficulty {q.difficulty}</span>
         </div>
+        {q.why && q.why.kind !== 'extra' && <div className="text-[12px] text-muted -mt-2.5 mb-4">{q.why.text}</div>}
 
-        <Md src={q.type === 'fill_blank' || q.type === 'cloze' ? numberBlanks(q.prompt) : q.prompt} className="text-[17px] leading-[1.65]" />
+        <Md src={displayPrompt(q)} className="text-[17px] leading-[1.65]" />
 
         <div className="mt-7">
-          <AnswerInput q={q} a={a} set={set} result={result} firstField={firstField} revealed={revealed} />
+          <AnswerInput q={q} a={a} set={set} result={result} firstField={firstField} revealed={revealed} onTimeUp={submit} />
         </div>
 
         {hints.length > 0 && (
@@ -450,7 +477,7 @@ function Question({
               <Button key={f.r} variant={f.r === 3 ? 'primary' : 'secondary'} onClick={() => submit({ self_rating: f.r })} kbd={String(f.r)}>{f.label}</Button>
             ))}
             {!result && q.type !== 'flashcard' && (
-              <Button variant="primary" onClick={() => submit()} disabled={!ready || busy} kbd={MULTILINE.has(q.type) ? 'Ctrl ↵' : '↵'}>{busy && q.type === 'code' ? 'Running…' : 'Check'}</Button>
+              <Button variant="primary" onClick={() => submit()} disabled={!ready || busy} kbd={MULTILINE.has(q.type) ? 'Ctrl ↵' : '↵'}>{busy && (q.type === 'code' || q.type === 'sql') ? 'Running…' : 'Check'}</Button>
             )}
             {result && q.type !== 'flashcard' && <Button variant="ghost" size="sm" onClick={() => onUndo(result.attempt_id)} kbd="z">Undo</Button>}
             {result && q.type !== 'flashcard' && <Button variant="primary" onClick={next} kbd="↵">{position + 1 === total ? 'Finish' : 'Next'}</Button>}
@@ -473,7 +500,7 @@ export function Feedback({ q, result, selfGraded, onSelfGrade, showDue = true }:
   const pending = result.grade_status === 'pending';
   const score = selfGraded ?? result.score;
   const verdict = pending && selfGraded === null ? null : (score ?? 0) >= 1 || result.correct ? 'Correct' : (score ?? 0) > 0 ? `Partly correct · ${pct(score)}` : 'Incorrect';
-  const reference = q.type === 'short_answer' ? result.answer.model_answer : q.type === 'code' && !q.spec.auto ? result.answer.reference_solution : null;
+  const reference = q.type === 'short_answer' ? result.answer.model_answer : q.type === 'code' && !q.spec.auto ? result.answer.reference_solution : q.type === 'speaking' ? result.answer.model_answer : null;
   return (
     <div className="mt-8 fade-in">
       {verdict && (
@@ -482,20 +509,20 @@ export function Feedback({ q, result, selfGraded, onSelfGrade, showDue = true }:
           {showDue && result.next_due && <span className="text-faint font-normal"> · next review in {fmtDue(result.next_due)}</span>}
         </div>
       )}
-      {reference && (
+      {(reference || pending) && (
         <Card className="mt-3 p-4">
-          <div className="text-[12px] text-faint mb-1.5">{q.type === 'code' ? 'Reference solution' : 'Model answer'}</div>
-          <Md src={q.type === 'code' ? '```' + q.spec.language + '\n' + reference + '\n```' : reference} />
+          {reference && <div className="text-[12px] text-faint mb-1.5">{q.type === 'code' ? 'Reference solution' : 'Model answer'}</div>}
+          {reference && <Md src={q.type === 'code' ? '```' + q.spec.language + '\n' + reference + '\n```' : reference} />}
           {result.answer.rubric?.length > 0 && (
             <ul className="mt-3 text-[13px] text-muted space-y-0.5">
               {result.answer.rubric.map((r: any, i: number) => <li key={i}>· {r.criterion} <span className="text-faint">({r.points})</span></li>)}
             </ul>
           )}
           {pending && onSelfGrade && (
-            <div className="mt-4 pt-4 border-t border-line">
+            <div className={reference || result.answer.rubric?.length ? 'mt-4 pt-4 border-t border-line' : ''}>
               {selfGraded === null ? (
                 <>
-                  <div className="text-[12.5px] text-muted mb-2">Grade yourself, or move on and leave it for your AI agent to grade.</div>
+                  <div className="text-[12.5px] text-muted mb-2">{q.type === 'speaking' ? 'Play your recording back and grade yourself.' : 'Grade yourself, or move on and leave it for your AI agent to grade.'}</div>
                   <div className="flex gap-1.5 flex-wrap">
                     {SELF.map((s, i) => <Button key={s.label} size="sm" onClick={() => onSelfGrade(s.score)} kbd={String(i + 1)}>{s.label}</Button>)}
                   </div>
@@ -537,13 +564,17 @@ function FlagDialog({ open, onClose, onFlag }: { open: boolean; onClose: () => v
   );
 }
 
-function Summary({ done, onFinish, finished }: { done: Done[]; onFinish: () => void; finished: boolean }) {
+function Summary({ done: all, onFinish, finished }: { done: Done[]; onFinish: () => void; finished: boolean }) {
   const [, nav] = useLocation();
   useEffect(() => { if (!finished) onFinish(); }, [finished, onFinish]);
+  // First tries only; second tries are counted separately.
+  const done = all.filter((d) => !isRetry(d.q));
+  const retried = all.filter((d) => isRetry(d.q) && d.result.score !== null);
+  const fixed = retried.filter((d) => (d.result.score ?? 0) >= 0.8).length;
   const graded = done.filter((d) => d.result.score !== null);
   const correct = graded.filter((d) => (d.result.score ?? 0) >= 0.8).length;
   const pending = done.filter((d) => d.result.grade_status === 'pending' && d.result.score === null).length;
-  const time = done.reduce((s, d) => s + d.time_ms, 0);
+  const time = all.reduce((s, d) => s + d.time_ms, 0);
   const missed = done.filter((d) => d.result.score !== null && (d.result.score ?? 0) < 0.8);
   useKeys({ Enter: () => nav('/'), Escape: () => nav('/') });
   return (
@@ -551,6 +582,7 @@ function Summary({ done, onFinish, finished }: { done: Done[]; onFinish: () => v
       <div className="text-[12.5px] text-muted">Session complete</div>
       <div className="text-[30px] font-semibold tracking-[-0.02em] mt-1">{graded.length ? pct(correct / graded.length) : '–'}</div>
       <div className="text-muted">{correct} of {graded.length} correct · {done.length} answered · {fmtMs(time)}{pending ? ` · ${pending} awaiting grade` : ''}</div>
+      {retried.length > 0 && <div className="text-muted">{fixed} of {retried.length} right on the second try</div>}
       {missed.length > 0 && (
         <div className="mt-8">
           <div className="text-[12.5px] text-muted mb-2">To revisit</div>

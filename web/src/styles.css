@@ -116,24 +116,27 @@ select {
   font: inherit;
 }
 
-.field {
-  width: 100%;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 7px 10px;
-  transition: border-color 120ms;
-}
-.field:hover {
-  border-color: var(--line-strong);
-}
-.field:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-textarea.field {
-  resize: vertical;
-  line-height: 1.5;
+/* In a layer, so width and border utilities on a field win. */
+@layer components {
+  .field {
+    width: 100%;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 7px 10px;
+    transition: border-color 120ms;
+  }
+  .field:hover {
+    border-color: var(--line-strong);
+  }
+  .field:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  textarea.field {
+    resize: vertical;
+    line-height: 1.5;
+  }
 }
 
 /* Rendered question content */

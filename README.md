@@ -9,7 +9,7 @@ Requires Node 22.18+ (Node 24 recommended). No native modules, no build step for
 ```bash
 npm install
 npm start          # builds the UI on first run, serves everything at http://localhost:4321
-npm run seed       # optional: 18 sample questions, at least one of every type
+npm run seed       # optional: 32 sample questions, at least one of every type
 ```
 
 Development (hot reload UI on :5173, API on :4321):
@@ -58,11 +58,11 @@ Settings → *Connect an AI agent* shows the exact commands with your paths and 
 | Group | Tools |
 |---|---|
 | Tags | `get_tag_tree`, `resolve_tags`, `create_tags`, `add_tag_alias`, `merge_tags`, `move_tag` |
-| Questions | `add_questions` (bulk, `dry_run`, `client_ref`), `check_duplicates`, `update_question`, `set_question_status`, `search_questions`, `get_questions`, `upload_image` |
+| Questions | `add_questions` (bulk, `dry_run`, `client_ref`), `check_duplicates`, `update_question`, `set_question_status`, `search_questions`, `get_questions`, `upload_image`, `get_question_types` (how to write each type), `test_question` (answer a draft or saved question; saves nothing) |
 | Grading | `list_pending_grades`, `submit_grades` |
 | Performance | `get_performance_summary`, `get_weak_areas` (calibrated mastery), `get_recommendations`, `get_study_tasks`, `get_recent_mistakes`, `get_coverage_gaps` |
 | Sessions | `create_quiz`, `create_practice_sets`, `list_practice_sets`, `update_practice_set`, `delete_practice_set` |
-| Prompts | `generate_from_source`, `generate_targeted_questions`, `grade_pending` |
+| Prompts | `generate_from_source`, `generate_targeted_questions`, `strengthen_questions`, `grade_pending` |
 
 ### Tagging rules (enforced by the server)
 
@@ -75,9 +75,23 @@ Settings → *Connect an AI agent* shows the exact commands with your paths and 
 
 ## Question types
 
-Multiple choice (single and multiple answer), true/false, fill in the blank, cloze (`{{c1::answer}}`), numeric (tolerance, units), matching (with distractors), ordering (partial credit by pairwise order), written answer and essay (rubric, graded by you or your agent), code, image hotspot, and flashcards. Prompts take markdown, LaTeX, code blocks and images; paste or drop an image into the editor to upload it.
+| Group | Types |
+|---|---|
+| Choose | multiple choice (one or several answers), true/false |
+| Recall | fill in the blank, cloze (`{{c1::answer}}`), recall a list, fill in the table, label the image, image hotspot, flashcard |
+| Maths | numeric (tolerance, units), **changing numbers** (new values every run, so you learn the method), any valid answer (checked against conditions), speed drill |
+| Arrange | matching, sort into groups, ordering, spot the error (and fix it) |
+| Code | write a function, **SQL query** (run, compared by its rows), predict the output, arrange the code |
+| Listen & speak | dictation, speaking (read aloud, repeat, retell, answer) |
+| Explain | written answer and essay (rubric, graded by you or your agent), multi-part (one passage, chart, spoken text or briefly shown screen with several questions) |
+
+The editor's *Try it* tab answers a draft without saving anything. Prompts take markdown, LaTeX, code blocks and images; paste or drop an image into the editor to upload it.
 
 **Code:** JavaScript questions with tests are graded automatically. Your code runs in a separate Node process with the permission model on (no file access, child processes or workers), an empty environment, a memory cap and a time limit; hidden tests only report pass or fail. Node before v25 doesn't block network access from that process, so a deployment should block egress (the provided manifests do). Other languages are graded against a reference solution by you or your agent.
+
+**SQL:** queries run on SQLite in a separate process, on a throwaway in-memory database built from the question. Reading files, attaching databases and changing data are blocked, and long or huge queries are stopped.
+
+**Speaking and listening:** your browser reads text aloud with the device's voices. Recordings stay in the tab and are never uploaded or stored. Turning speech into text is off until you tick it; most browsers use their maker's online speech service for that unless they can do it on the device. Without it, play yourself back and grade yourself.
 
 **Images** are stored in `data/media/` under their content hash. PNG, JPEG, GIF, WebP and AVIF only: SVG is refused because it can carry scripts. When the agent passes a URL, the server only downloads public https addresses, never private or local ones.
 
@@ -87,7 +101,8 @@ Multiple choice (single and multiple answer), true/false, fill in the blank, clo
 - **Schedule fitting:** Settings → *Schedule* fits the FSRS weights to your own reviews (needs 100 reviews spaced a day or more apart; 1,000+ is steadier). It shows prediction error on cards left out of the fit before you apply anything, and applying recomputes every card from its history. *Reset to defaults* undoes it.
 - **Calibration:** an Elo/IRT model updates your ability per tag (parents at half weight) and each question's difficulty after every graded answer. "Mastery" is the predicted chance of answering an average-difficulty question in that tag.
 - **Practice sets:** saved quiz definitions (mode, tags and/or fixed questions, size, time limit) listed by group on the *Practice sets* page; every start is a fresh run, so a mock test can be retaken as often as you like. Agents manage them with `create_practice_sets`, `list_practice_sets`, `update_practice_set` and `delete_practice_set`. A session's time limit runs from when it is first opened.
-- **Modes:** *Spaced review* (due + new), *Adaptive* (mix of due, weak and new, aiming at ~80% predicted success), *Weak areas* (lowest-mastery tags), *Practice* (weighted random), *Exam* (random sample spread across tags, no feedback until you submit, mark questions for review, then a full review screen; blank answers score zero). Any mode can have a time limit. Save any setup as a preset.
+- **Modes:** *Spaced review* (due + new), *Adaptive* (past mistakes, due reviews, weak topics and hardly tested ones), *Weak areas* (mistakes and new questions in the weakest topics), *Practice* (like Adaptive, with more new ground and no daily limit on new questions), *Exam* (fair sample across topics, no feedback until you submit, mark questions for review, then a full review screen; blank answers score zero). Any mode can have a time limit. Save any setup as a preset.
+- **Picking questions** (`src/core/picker.ts`): each session start works out what you know from your answers. A right answer counts for less when it could be luck: few options, or you said you were guessing (how far to trust that is learned from your record). Skill is estimated per topic, leaning on the parent topic while answers are few, and old answers fade. Each question shows why it came up. In Spaced review, Adaptive and Weak areas, a missed question comes back once a few questions later; second tries update the schedule but not mastery or accuracy.
 - **Leeches:** a question forgotten 6 times (configurable) is flagged and leaves the queue until rewritten.
 - **Undo:** `z` reverts the last answer, including schedule and calibration.
 - **Analytics:** accuracy over time, tag mastery with 14-day trend, forgetting curve and schedule calibration, speed vs accuracy, confidence calibration, difficulty, type, time of day, hesitation and answer changes.
@@ -95,7 +110,7 @@ Multiple choice (single and multiple answer), true/false, fill in the blank, clo
 
 ## Keyboard
 
-Press `?` anywhere. `Ctrl+K` opens the command palette: pages, actions, study sessions, practice by tag, and question search. The essentials: `Enter` on Home starts your review; in a session `1–9` pick, `Enter` checks/next, `q w e r` confidence, `h` hint, `x` flag, `s` skip, `z` undo, `o` open in library, `Esc` end. Matching: digits assign, ↑/↓ change row. Ordering: ↑/↓ pick, Alt+↑/↓ move. Code: Ctrl+' runs tests, Ctrl+Enter submits. Exam: ←/→ move between questions, `m` marks, Ctrl+Enter submits. `g` then a letter jumps between pages. `\` toggles light/dark.
+Press `?` anywhere. `Ctrl+K` opens the command palette: pages, actions, study sessions, practice by tag, and question search. The essentials: `Enter` on Home starts your review; in a session `1–9` pick, `Enter` checks/next, `q w e r` confidence, `h` hint, `x` flag, `s` skip, `z` undo, `o` open in library, `Esc` end. Matching: digits assign, ↑/↓ change row. Ordering: ↑/↓ pick, Alt+↑/↓ move. Groups: digits assign. Arranging code: digits add a line, ←/→ indent, Alt+↑/↓ move. Code and SQL: Ctrl+' runs, Ctrl+Enter submits. Exam: ←/→ move between questions, `m` marks, Ctrl+Enter submits. `g` then a letter jumps between pages. `\` toggles light/dark.
 
 ## Tests
 

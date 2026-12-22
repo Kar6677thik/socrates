@@ -18,7 +18,8 @@ import { backup } from '../core/db.ts';
 import { buildMcpServer } from '../mcp/server.ts';
 import { TagError } from '../core/tags.ts';
 import { QTYPES, TYPE_LABELS, codeAutoGraded } from '../core/qtypes.ts';
-import { runJs, redact } from '../core/coderun.ts';
+import { runJs, runSql, redact } from '../core/coderun.ts';
+import { tryQuestion } from '../core/tryout.ts';
 import { saveImage, fetchImage, decodeBase64, mimeFor, mediaDir } from '../core/media.ts';
 import { optimize, applyWeights } from '../core/optimize.ts';
 import { upload, preview as importPreview, commit as importCommit, exportJson, FORMATS, type ImportFormat } from '../core/importer.ts';
@@ -292,10 +293,12 @@ function uiServer(app: App, cfg: Config, deps: Deps): Hono {
   api.patch('/questions/:id', async (c) => {
     const b = await c.req.json();
     const { edit_kind, ...patch } = b;
-    const r = app.questions.update(num(c.req.param('id')), patch, { editKind: edit_kind });
+    const r = await app.questions.updateAsync(num(c.req.param('id')), patch, { editKind: edit_kind });
     app.backfillEmbeddings();
     return c.json(r);
   });
+  /** Editor: show a draft (or saved question) as a learner sees it, and grade a trial answer. Saves nothing. */
+  api.post('/questions/try', async (c) => c.json(await tryQuestion(app.questions, await c.req.json(), { runCode: true })));
   api.post('/questions/status', async (c) => {
     const b = await c.req.json();
     return c.json({ changed: app.questions.setStatus(b.ids, b.status) });
@@ -305,17 +308,24 @@ function uiServer(app: App, cfg: Config, deps: Deps): Hono {
     return c.json({ ok: true });
   });
   api.post('/questions/:id/restore', async (c) => c.json(app.questions.restore(num(c.req.param('id')), (await c.req.json()).version)));
-  api.get('/questions/:id/hint/:i', (c) => c.json({ hint: app.study.hint(num(c.req.param('id')), num(c.req.param('i'))) }));
+  api.get('/questions/:id/hint/:i', (c) => c.json({ hint: app.study.hint(num(c.req.param('id')), num(c.req.param('i')), Number(c.req.query('seed') ?? 0) || 0) }));
 
   // ---- Study
   api.post('/sessions', async (c) => c.json(app.study.startSession(await c.req.json())));
   api.get('/sessions/:id', (c) => c.json(app.study.loadSession(num(c.req.param('id')))));
+  /** A question just missed in this session, to ask once more; null when it should not be. */
+  api.post('/sessions/:id/again', async (c) => c.json({ question: app.study.again(num(c.req.param('id')), num((await c.req.json()).question_id)) }));
   api.post('/sessions/:id/end', (c) => c.json(app.study.endSession(num(c.req.param('id')))));
   api.post('/attempts', async (c) => c.json(await app.study.submitAsync(await c.req.json())));
   /** Run JavaScript code against a question's visible + hidden tests without recording an attempt. */
   api.post('/code/run', async (c) => {
     const b = await c.req.json();
     const q = app.questions.get(num(String(b.question_id)));
+    // SQL: run the query like a console would (rows or error, no verdict). Without a query, just the tables.
+    if (q?.type === 'sql') {
+      const { verdict: _v, expected: _e, ...r } = await runSql(q.spec.setup_sql, typeof b.sql === 'string' ? b.sql : 'SELECT 1', null);
+      return c.json(typeof b.sql === 'string' ? r : { tables: r.tables, error: r.error });
+    }
     if (!q || q.type !== 'code' || !codeAutoGraded(q.spec)) throw new Error('This question has no runnable tests.');
     return c.json(redact(await runJs(String(b.code ?? ''), q.spec.tests, q.spec.function_name ?? 'solution')));
   });

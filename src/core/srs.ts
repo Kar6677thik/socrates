@@ -72,6 +72,8 @@ export function cardRetrievability(card: { stability: number; last_review?: Date
 /** Typical answer time for a type, used when a question has no history yet. */
 const BASELINE_MS: Record<string, number> = {
   true_false: 6000, mcq_single: 10000, mcq_multi: 15000, numeric: 25000, fill_blank: 15000, flashcard: 8000, short_answer: 60000,
+  parametric: 60000, multi_part: 180000, categorize: 30000, spot_error: 20000, table: 60000, list_recall: 40000, image_label: 30000,
+  constraint: 45000, output: 45000, parsons: 60000, sql: 120000, dictation: 30000, speaking: 60000, drill: 90000,
 };
 
 /**

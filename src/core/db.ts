@@ -204,6 +204,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN opened_at INTEGER;         -- first time the session was loaded; timers run from here
   CREATE INDEX sessions_practice_set ON sessions(practice_set_id) WHERE practice_set_id IS NOT NULL;
   `,
+  /* 5: why each question was picked; second tries within a session */ `
+  ALTER TABLE sessions ADD COLUMN why TEXT;                  -- JSON {question_id: {kind, text}}
+  ALTER TABLE attempts ADD COLUMN retry INTEGER NOT NULL DEFAULT 0;   -- 1 = asked again after a miss, minutes after seeing the answer
+  `,
 ];
 
 export function openDb(path = DEFAULT_DB_PATH): DB {

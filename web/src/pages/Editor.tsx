@@ -6,6 +6,7 @@ import { useKeys } from '../lib/keys';
 import { Button, Field, Badge, Card, Segmented, toast, Kbd, SourceLine } from '../components/ui';
 import { TagInput } from '../components/TagInput';
 import { PromptField, ClozeHelp, MatchingForm, OrderingForm, CodeForm, HotspotForm } from '../components/EditorExtras';
+import { ExtraForm, TryQuestion, cleanExtra, isExtraType, EXTRA_DEFAULTS } from '../components/EditorTypes';
 
 /** Cloze answers (first alternative of each {{cN::…}}), for previews. */
 const clozeAnswers = (prompt: string) => [...prompt.matchAll(/\{\{c\d+::([\s\S]*?)(?:::[\s\S]*?)?\}\}/g)].map((m) => firstAlt(m[1]));
@@ -36,6 +37,7 @@ const DEFAULT_SPEC: Record<QType, any> = {
   cloze: {},
   code: { language: 'javascript', function_name: 'solution', starter: 'function solution() {\n  \n}\n', tests: [{ args: [], expected: null }] },
   hotspot: { image: '', regions: [] },
+  ...EXTRA_DEFAULTS,
 };
 
 export const toDraft = (q: Question): Draft => ({
@@ -43,39 +45,153 @@ export const toDraft = (q: Question): Draft => ({
   explanation: q.explanation ?? '', hints: q.hints, citation: q.citation ?? '', source: q.source, spec: q.spec,
 });
 
-/** Flat payload the API expects (common fields + type-specific fields). */
-export function toPayload(d: Draft) {
-  const spec = { ...d.spec };
-  if (d.type === 'mcq_single' || d.type === 'mcq_multi') spec.options = spec.options.map((o: string) => o.trim());
-  if (d.type === 'fill_blank') spec.blanks = spec.blanks.map((b: any) => ({ ...b, accept: b.accept.map((a: string) => a.trim()).filter(Boolean) }));
-  if (d.type === 'short_answer' && !spec.rubric?.length) delete spec.rubric;
-  if (d.type === 'matching') {
+/** Form state to stored fields: trims, drops what is empty, turns typed numbers into numbers. */
+function cleanSpec(type: QType, raw: any): any {
+  if (isExtraType(type)) return cleanExtra(type, raw, cleanSpec);
+  const spec = { ...raw };
+  if (type === 'mcq_single' || type === 'mcq_multi') spec.options = spec.options.map((o: string) => o.trim());
+  if (type === 'fill_blank') spec.blanks = spec.blanks.map((b: any) => ({ ...b, accept: b.accept.map((a: string) => a.trim()).filter(Boolean) }));
+  if (type === 'short_answer' && !spec.rubric?.length) delete spec.rubric;
+  if (type === 'matching') {
     spec.pairs = spec.pairs.map((p: any) => ({ left: p.left.trim(), right: p.right.trim() }));
     spec.distractors = (spec.distractors ?? []).map((x: string) => x.trim()).filter(Boolean);
     if (!spec.distractors.length) delete spec.distractors;
   }
-  if (d.type === 'ordering') spec.items = spec.items.map((x: string) => x.trim());
-  if (d.type === 'code') {
+  if (type === 'ordering') spec.items = spec.items.map((x: string) => x.trim());
+  if (type === 'code') {
     if (!/^(js|javascript)$/i.test(spec.language)) { delete spec.tests; delete spec.function_name; }
     else if (!spec.tests?.length) delete spec.tests;
     for (const k of ['starter', 'reference_solution', 'function_name']) if (!spec[k]) delete spec[k];
   }
-  if (d.type === 'numeric') {
+  if (type === 'numeric') {
     spec.answer = Number(spec.answer);
     if (spec.tolerance === '' || spec.tolerance == null) delete spec.tolerance; else spec.tolerance = Number(spec.tolerance);
     if (!spec.unit) delete spec.unit;
   }
+  return spec;
+}
+
+/** Flat payload the API expects (common fields + type-specific fields). */
+export function toPayload(d: Draft) {
   return {
     type: d.type, prompt: d.prompt, tags: d.tags, difficulty: d.difficulty,
-    explanation: d.explanation.trim() || null, hints: d.hints.filter((h) => h.trim()), citation: d.citation.trim() || null, source: d.source, ...spec,
+    explanation: d.explanation.trim() || null, hints: d.hints.filter((h) => h.trim()), citation: d.citation.trim() || null, source: d.source, ...cleanSpec(d.type, d.spec),
   };
+}
+
+/** The fields of one type; also used for each part of a multi-part question. */
+function Spec({ type, prompt, s, spec }: { type: QType; prompt: string; s: any; spec: (patch: any) => void }) {
+  const blankCount = (prompt.match(/\{\{\s*blank\s*\}\}/g) ?? []).length;
+  if (isExtraType(type)) return <ExtraForm type={type} s={s} spec={spec} Spec={Spec} defaults={(t) => DEFAULT_SPEC[t]} />;
+  return (
+    <>
+      {type === 'cloze' && <ClozeHelp />}
+      {type === 'matching' && <MatchingForm s={s} spec={spec} />}
+      {type === 'ordering' && <OrderingForm s={s} spec={spec} />}
+      {type === 'code' && <CodeForm s={s} spec={spec} />}
+      {type === 'hotspot' && <HotspotForm s={s} spec={spec} />}
+
+      {(type === 'mcq_single' || type === 'mcq_multi') && (
+        <Field label={type === 'mcq_single' ? 'Options (select the correct one)' : 'Options (select all correct)'}>
+          <div className="space-y-2">
+            {s.options.map((o: string, i: number) => {
+              const isCorrect = type === 'mcq_single' ? s.correct === i : s.correct.includes(i);
+              return (
+                <div key={i} className="flex items-center gap-2">
+                  <input
+                    type={type === 'mcq_single' ? 'radio' : 'checkbox'}
+                    checked={isCorrect}
+                    onChange={() => spec({ correct: type === 'mcq_single' ? i : isCorrect ? s.correct.filter((x: number) => x !== i) : [...s.correct, i].sort() })}
+                    className="accent-[var(--good)] w-4 h-4"
+                    aria-label={`Option ${i + 1} correct`}
+                  />
+                  <input className="field" value={o} placeholder={`Option ${i + 1}`} onChange={(e) => { const v = [...s.options]; v[i] = e.target.value; spec({ options: v }); }} />
+                  <button
+                    type="button"
+                    disabled={s.options.length <= 2}
+                    className="text-faint hover:text-text disabled:opacity-30 px-1"
+                    onClick={() => {
+                      const opts = s.options.filter((_: string, j: number) => j !== i);
+                      const fix = (c: number) => (c > i ? c - 1 : c);
+                      spec({ options: opts, correct: type === 'mcq_single' ? (s.correct === i ? 0 : fix(s.correct)) : s.correct.filter((c: number) => c !== i).map(fix) });
+                    }}
+                    aria-label="Remove option"
+                  >×</button>
+                </div>
+              );
+            })}
+            {s.options.length < 10 && <Button size="sm" variant="ghost" onClick={() => spec({ options: [...s.options, ''] })}>Add option</Button>}
+          </div>
+        </Field>
+      )}
+
+      {type === 'true_false' && (
+        <Field label="Answer">
+          <Segmented value={String(s.correct)} onChange={(v) => spec({ correct: v === 'true' })} options={[{ value: 'true', label: 'True' }, { value: 'false', label: 'False' }]} />
+        </Field>
+      )}
+
+      {type === 'fill_blank' && (
+        <Field label="Accepted answers per blank" hint={`Comma-separated alternatives. The prompt has ${blankCount} blank${blankCount === 1 ? '' : 's'}.`}>
+          <div className="space-y-2">
+            {s.blanks.map((b: any, i: number) => (
+              <div key={i} className="flex items-center gap-2">
+                <span className="w-5 text-faint text-right">{i + 1}</span>
+                <input className="field" value={b.accept.join(', ')} placeholder="answer, alternative" onChange={(e) => { const v = [...s.blanks]; v[i] = { ...b, accept: e.target.value.split(',').map((x) => x.trimStart()) }; spec({ blanks: v }); }} />
+                <label className="flex items-center gap-1.5 text-[12px] text-muted whitespace-nowrap">
+                  <input type="checkbox" checked={!!b.case_sensitive} onChange={(e) => { const v = [...s.blanks]; v[i] = { ...b, case_sensitive: e.target.checked || undefined }; spec({ blanks: v }); }} /> case
+                </label>
+                <button type="button" className="text-faint hover:text-text px-1" disabled={s.blanks.length <= 1} onClick={() => spec({ blanks: s.blanks.filter((_: any, j: number) => j !== i) })}>×</button>
+              </div>
+            ))}
+            <Button size="sm" variant="ghost" onClick={() => spec({ blanks: [...s.blanks, { accept: [''] }] })}>Add blank</Button>
+          </div>
+        </Field>
+      )}
+
+      {type === 'numeric' && (
+        <div className="grid grid-cols-3 gap-3">
+          <Field label="Answer"><input className="field font-mono" value={s.answer} onChange={(e) => spec({ answer: e.target.value })} /></Field>
+          <Field label="Tolerance" hint={s.relative ? 'fraction, e.g. 0.01 = 1%' : 'absolute'}>
+            <div className="flex gap-2 items-center">
+              <input className="field font-mono" value={s.tolerance ?? ''} placeholder="exact" onChange={(e) => spec({ tolerance: e.target.value })} />
+              <label className="text-[12px] text-muted flex items-center gap-1"><input type="checkbox" checked={!!s.relative} onChange={(e) => spec({ relative: e.target.checked || undefined })} />%</label>
+            </div>
+          </Field>
+          <Field label="Unit"><input className="field" value={s.unit ?? ''} onChange={(e) => spec({ unit: e.target.value })} /></Field>
+        </div>
+      )}
+
+      {type === 'short_answer' && (
+        <>
+          <Field label="Model answer"><textarea className="field" rows={4} value={s.model_answer} onChange={(e) => spec({ model_answer: e.target.value })} /></Field>
+          <Field label="Rubric" hint="Criteria the grader scores. Score = points earned / total.">
+            <div className="space-y-2">
+              {(s.rubric ?? []).map((r: any, i: number) => (
+                <div key={i} className="flex gap-2">
+                  <input className="field" value={r.criterion} placeholder="Criterion" onChange={(e) => { const v = [...s.rubric]; v[i] = { ...r, criterion: e.target.value }; spec({ rubric: v }); }} />
+                  <input className="field w-20 font-mono" value={r.points} onChange={(e) => { const v = [...s.rubric]; v[i] = { ...r, points: Number(e.target.value) || 0 }; spec({ rubric: v }); }} />
+                  <button type="button" className="text-faint hover:text-text px-1" onClick={() => spec({ rubric: s.rubric.filter((_: any, j: number) => j !== i) })}>×</button>
+                </div>
+              ))}
+              <Button size="sm" variant="ghost" onClick={() => spec({ rubric: [...(s.rubric ?? []), { criterion: '', points: 1 }] })}>Add criterion</Button>
+            </div>
+          </Field>
+          <label className="flex items-center gap-2 text-[13px] text-muted"><input type="checkbox" checked={!!s.long} onChange={(e) => spec({ long: e.target.checked || undefined })} /> Essay (large answer box)</label>
+        </>
+      )}
+
+      {type === 'flashcard' && (
+        <Field label="Back"><textarea className="field" rows={4} value={s.back} onChange={(e) => spec({ back: e.target.value })} /></Field>
+      )}
+    </>
+  );
 }
 
 export function QuestionForm({ draft, onChange }: { draft: Draft; onChange: (d: Draft) => void }) {
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
   const spec = (patch: any) => onChange({ ...draft, spec: { ...draft.spec, ...patch } });
   const s = draft.spec;
-  const blankCount = (draft.prompt.match(/\{\{\s*blank\s*\}\}/g) ?? []).length;
 
   return (
     <div className="space-y-5">
@@ -96,105 +212,7 @@ export function QuestionForm({ draft, onChange }: { draft: Draft; onChange: (d: 
       <Field label="Question" hint={draft.type === 'fill_blank' ? 'Mark each blank with {{blank}}. Markdown, $LaTeX$ and ```code``` work. Paste or drop images.' : 'Markdown, $LaTeX$, $$display math$$ and ```code``` blocks work. Paste or drop images.'}>
         <PromptField value={draft.prompt} onChange={(prompt) => set({ prompt })} />
       </Field>
-      {draft.type === 'cloze' && <ClozeHelp />}
-      {draft.type === 'matching' && <MatchingForm s={s} spec={spec} />}
-      {draft.type === 'ordering' && <OrderingForm s={s} spec={spec} />}
-      {draft.type === 'code' && <CodeForm s={s} spec={spec} />}
-      {draft.type === 'hotspot' && <HotspotForm s={s} spec={spec} />}
-
-      {(draft.type === 'mcq_single' || draft.type === 'mcq_multi') && (
-        <Field label={draft.type === 'mcq_single' ? 'Options (select the correct one)' : 'Options (select all correct)'}>
-          <div className="space-y-2">
-            {s.options.map((o: string, i: number) => {
-              const isCorrect = draft.type === 'mcq_single' ? s.correct === i : s.correct.includes(i);
-              return (
-                <div key={i} className="flex items-center gap-2">
-                  <input
-                    type={draft.type === 'mcq_single' ? 'radio' : 'checkbox'}
-                    checked={isCorrect}
-                    onChange={() => spec({ correct: draft.type === 'mcq_single' ? i : isCorrect ? s.correct.filter((x: number) => x !== i) : [...s.correct, i].sort() })}
-                    className="accent-[var(--good)] w-4 h-4"
-                    aria-label={`Option ${i + 1} correct`}
-                  />
-                  <input className="field" value={o} placeholder={`Option ${i + 1}`} onChange={(e) => { const v = [...s.options]; v[i] = e.target.value; spec({ options: v }); }} />
-                  <button
-                    type="button"
-                    disabled={s.options.length <= 2}
-                    className="text-faint hover:text-text disabled:opacity-30 px-1"
-                    onClick={() => {
-                      const opts = s.options.filter((_: string, j: number) => j !== i);
-                      const fix = (c: number) => (c > i ? c - 1 : c);
-                      spec({ options: opts, correct: draft.type === 'mcq_single' ? (s.correct === i ? 0 : fix(s.correct)) : s.correct.filter((c: number) => c !== i).map(fix) });
-                    }}
-                    aria-label="Remove option"
-                  >×</button>
-                </div>
-              );
-            })}
-            {s.options.length < 10 && <Button size="sm" variant="ghost" onClick={() => spec({ options: [...s.options, ''] })}>Add option</Button>}
-          </div>
-        </Field>
-      )}
-
-      {draft.type === 'true_false' && (
-        <Field label="Answer">
-          <Segmented value={String(s.correct)} onChange={(v) => spec({ correct: v === 'true' })} options={[{ value: 'true', label: 'True' }, { value: 'false', label: 'False' }]} />
-        </Field>
-      )}
-
-      {draft.type === 'fill_blank' && (
-        <Field label="Accepted answers per blank" hint={`Comma-separated alternatives. The prompt has ${blankCount} blank${blankCount === 1 ? '' : 's'}.`}>
-          <div className="space-y-2">
-            {s.blanks.map((b: any, i: number) => (
-              <div key={i} className="flex items-center gap-2">
-                <span className="w-5 text-faint text-right">{i + 1}</span>
-                <input className="field" value={b.accept.join(', ')} placeholder="answer, alternative" onChange={(e) => { const v = [...s.blanks]; v[i] = { ...b, accept: e.target.value.split(',').map((x) => x.trimStart()) }; spec({ blanks: v }); }} />
-                <label className="flex items-center gap-1.5 text-[12px] text-muted whitespace-nowrap">
-                  <input type="checkbox" checked={!!b.case_sensitive} onChange={(e) => { const v = [...s.blanks]; v[i] = { ...b, case_sensitive: e.target.checked || undefined }; spec({ blanks: v }); }} /> case
-                </label>
-                <button type="button" className="text-faint hover:text-text px-1" disabled={s.blanks.length <= 1} onClick={() => spec({ blanks: s.blanks.filter((_: any, j: number) => j !== i) })}>×</button>
-              </div>
-            ))}
-            <Button size="sm" variant="ghost" onClick={() => spec({ blanks: [...s.blanks, { accept: [''] }] })}>Add blank</Button>
-          </div>
-        </Field>
-      )}
-
-      {draft.type === 'numeric' && (
-        <div className="grid grid-cols-3 gap-3">
-          <Field label="Answer"><input className="field font-mono" value={s.answer} onChange={(e) => spec({ answer: e.target.value })} /></Field>
-          <Field label="Tolerance" hint={s.relative ? 'fraction, e.g. 0.01 = 1%' : 'absolute'}>
-            <div className="flex gap-2 items-center">
-              <input className="field font-mono" value={s.tolerance ?? ''} placeholder="exact" onChange={(e) => spec({ tolerance: e.target.value })} />
-              <label className="text-[12px] text-muted flex items-center gap-1"><input type="checkbox" checked={!!s.relative} onChange={(e) => spec({ relative: e.target.checked || undefined })} />%</label>
-            </div>
-          </Field>
-          <Field label="Unit"><input className="field" value={s.unit ?? ''} onChange={(e) => spec({ unit: e.target.value })} /></Field>
-        </div>
-      )}
-
-      {draft.type === 'short_answer' && (
-        <>
-          <Field label="Model answer"><textarea className="field" rows={4} value={s.model_answer} onChange={(e) => spec({ model_answer: e.target.value })} /></Field>
-          <Field label="Rubric" hint="Criteria the grader scores. Score = points earned / total.">
-            <div className="space-y-2">
-              {(s.rubric ?? []).map((r: any, i: number) => (
-                <div key={i} className="flex gap-2">
-                  <input className="field" value={r.criterion} placeholder="Criterion" onChange={(e) => { const v = [...s.rubric]; v[i] = { ...r, criterion: e.target.value }; spec({ rubric: v }); }} />
-                  <input className="field w-20 font-mono" value={r.points} onChange={(e) => { const v = [...s.rubric]; v[i] = { ...r, points: Number(e.target.value) || 0 }; spec({ rubric: v }); }} />
-                  <button type="button" className="text-faint hover:text-text px-1" onClick={() => spec({ rubric: s.rubric.filter((_: any, j: number) => j !== i) })}>×</button>
-                </div>
-              ))}
-              <Button size="sm" variant="ghost" onClick={() => spec({ rubric: [...(s.rubric ?? []), { criterion: '', points: 1 }] })}>Add criterion</Button>
-            </div>
-          </Field>
-          <label className="flex items-center gap-2 text-[13px] text-muted"><input type="checkbox" checked={!!s.long} onChange={(e) => spec({ long: e.target.checked || undefined })} /> Essay (large answer box)</label>
-        </>
-      )}
-
-      {draft.type === 'flashcard' && (
-        <Field label="Back"><textarea className="field" rows={4} value={s.back} onChange={(e) => spec({ back: e.target.value })} /></Field>
-      )}
+      <Spec type={draft.type} prompt={draft.prompt} s={s} spec={spec} />
 
       <Field label="Tags" hint="Reuse existing tags. Use › or > for hierarchy, e.g. math › calculus › integrals.">
         <TagInput value={draft.tags} onChange={(tags) => set({ tags })} />
@@ -243,7 +261,7 @@ export function QuestionView({ d }: { d: Draft }) {
   return (
     <div>
       <div className="text-[12px] text-faint mb-3">{TYPE_LABELS[d.type]} · difficulty {d.difficulty} · {d.tags.map((t) => tagLabel(t, names)).join(', ') || 'no tags'}</div>
-      <Md src={d.prompt || '*Empty question*'} className="text-[15px]" />
+      {isExtraType(d.type) ? <TryQuestion item={toPayload(d)} mode="key" /> : <Md src={d.prompt || '*Empty question*'} className="text-[15px]" />}
       <div className="mt-4 text-[14px]">
         {(d.type === 'mcq_single' || d.type === 'mcq_multi') && (
           <div className="space-y-1.5">
@@ -300,7 +318,7 @@ export function QuestionView({ d }: { d: Draft }) {
           </div>
         ) : <div className="text-faint text-[13px]">No image yet.</div>)}
       </div>
-      {d.explanation && <div className="mt-4"><div className="text-[12px] text-faint mb-1">Explanation</div><Md src={d.explanation} className="text-muted" /></div>}
+      {d.explanation && d.type !== 'parametric' && <div className="mt-4"><div className="text-[12px] text-faint mb-1">Explanation</div><Md src={d.explanation} className="text-muted" /></div>}
       {d.hints.length > 0 && <div className="mt-3 text-[13px] text-muted">{d.hints.length} hint{d.hints.length > 1 ? 's' : ''}</div>}
     </div>
   );
@@ -319,6 +337,7 @@ export default function Editor({ id }: { id?: number }) {
   const [draft, setDraft] = useState<Draft | null>(id ? null : { type: 'mcq_single', prompt: '', tags: [], difficulty: 3, explanation: '', hints: [], citation: '', source: null, spec: DEFAULT_SPEC.mcq_single });
   const [saving, setSaving] = useState(false);
   const [issues, setIssues] = useState<string[]>([]);
+  const [view, setView] = useState<'key' | 'try'>('key');
 
   useEffect(() => { if (data && !draft) setDraft(toDraft(data.question)); }, [data, draft]);
 
@@ -392,8 +411,8 @@ export default function Editor({ id }: { id?: number }) {
         <QuestionForm draft={draft} onChange={setDraft} />
         <div className="space-y-6">
           <Card className="p-5 sticky top-4">
-            <div className="text-[12px] text-faint mb-3 flex justify-between"><span>Preview</span><span>with answer</span></div>
-            <QuestionView d={draft} />
+            <div className="mb-4"><Segmented value={view} onChange={setView} options={[{ value: 'key', label: 'With answer' }, { value: 'try', label: 'Try it' }]} /></div>
+            {view === 'key' ? <QuestionView d={draft} /> : <TryQuestion item={toPayload(draft)} mode="try" />}
           </Card>
           {data && <History data={data} onRestore={async (v) => { await api.post(`/questions/${id}/restore`, { version: v }); setDraft(null); invalidate(`/questions/${id}`); toast(`Restored version ${v}`); }} />}
         </div>

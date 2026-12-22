@@ -4,7 +4,7 @@ import { api, invalidate, pct, fmtMs, tagLabel, useTagNames, TYPE_LABELS, type P
 import { Md, MdLine } from '../lib/md';
 import { useKeys } from '../lib/keys';
 import { Button, Kbd, Modal, Card, Chip, toast } from '../components/ui';
-import { AnswerInput, answerKeys, emptyAnswer, hasAnswer, toResponse, numberBlanks, TEXT_TYPES, MULTILINE, type Answer, type SetAnswer } from '../components/answers';
+import { AnswerInput, answerKeys, emptyAnswer, hasAnswer, toResponse, displayPrompt, TEXT_TYPES, MULTILINE, type Answer, type SetAnswer } from '../components/answers';
 import { Feedback, clock, type SessionData } from './Study';
 
 /**
@@ -220,7 +220,7 @@ function ExamQuestion({ q, a, set, n, firstField, marked }: { q: PublicQuestion;
         <span className="truncate">{q.tags.map((t) => tagLabel(t, names)).join(', ')}</span>
         {marked && <span className="ml-auto text-warn">marked</span>}
       </div>
-      <Md src={q.type === 'fill_blank' || q.type === 'cloze' ? numberBlanks(q.prompt) : q.prompt} className="text-[17px] leading-[1.65]" />
+      <Md src={displayPrompt(q)} className="text-[17px] leading-[1.65]" />
       <div className="mt-7"><AnswerInput q={q} a={a} set={set} firstField={firstField} /></div>
     </div>
   );
@@ -289,7 +289,7 @@ function Review({ qs, answers, results, marked, track, timeUsed }: {
               </button>
               {isOpen && r && (
                 <div className="px-4 pb-5 pt-1 border-t border-line">
-                  <Md src={x.type === 'fill_blank' || x.type === 'cloze' ? numberBlanks(x.prompt) : x.prompt} className="text-[15px] mt-3" />
+                  <Md src={displayPrompt(x)} className="text-[15px] mt-3" />
                   <div className="mt-5"><AnswerInput q={x} a={answers[x.id]} set={() => {}} result={r} locked /></div>
                   <Feedback q={x} result={r} selfGraded={self[x.id] ?? null} onSelfGrade={(v) => selfGrade(x.id, v)} showDue={false} />
                 </div>

@@ -3,6 +3,7 @@ import { api, type PublicQuestion, type SubmitResult } from '../lib/api';
 import { Md } from '../lib/md';
 import { useKeys } from '../lib/keys';
 import { Kbd, Button, toast } from './ui';
+import { ExtraInput } from './answers-extra';
 
 const CodeEditor = lazy(() => import('./CodeEditor'));
 
@@ -23,7 +24,20 @@ export interface Answer {
   moved: boolean;
   code: string;
   point: { x: number; y: number } | null;
+  /** Active row, line, part or drill item. */
   cursor: number;
+  parts: Answer[];
+  entries: string[];
+  picks: number[];
+  fixes: Record<number, string>;
+  none: boolean;
+  placed: { i: number; indent: number }[];
+  /** Times the audio (or the flashed text) has been played. */
+  plays: number;
+  /** Length of the recording. */
+  seconds: number;
+  /** When a drill was started. */
+  started: number | null;
 }
 
 /** Stable per-question shuffle (seeded by id + salt) so re-renders and revisits keep the order. */
@@ -56,10 +70,21 @@ export function emptyAnswer(q: PublicQuestion): Answer {
   }
   return {
     choice: null, choices: [], tf: null, text: '', moved: false, cursor: 0, point: null, order,
-    blanks: Array(q.spec.blanks ?? 0).fill(''),
-    map: Array(q.spec.lefts?.length ?? 0).fill(null),
+    blanks: Array(q.type === 'constraint' ? q.spec.fields.length : q.spec.blanks ?? 0).fill(''),
+    map: Array((q.type === 'categorize' ? q.spec.items : q.spec.lefts)?.length ?? 0).fill(null),
     code: q.spec.starter ?? '',
+    parts: q.type === 'multi_part' ? q.spec.parts.map((_: unknown, i: number) => emptyAnswer(partQuestion(q, i))) : [],
+    entries: [], picks: [], fixes: {}, none: false, placed: [], plays: 0, seconds: 0, started: null,
   };
+}
+
+/** A part of a multi_part question, as a question of its own. */
+export const partQuestion = (q: PublicQuestion, i: number): PublicQuestion => ({ ...q, ...q.spec.parts[i], id: q.id * 100 + i + 1, hints: 0 });
+
+export function partResult(r: SubmitResult, i: number): SubmitResult {
+  const g = r.detail?.parts?.[i];
+  const k = r.answer?.parts?.[i];
+  return { ...r, score: g?.score ?? 0, correct: g?.correct ?? false, detail: g?.detail, answer: k?.answer ?? {}, explanation: k?.explanation ?? null };
 }
 
 export function hasAnswer(q: PublicQuestion, a: Answer): boolean {
@@ -76,6 +101,20 @@ export function hasAnswer(q: PublicQuestion, a: Answer): boolean {
     case 'code': return a.code.trim() !== '' && a.code.trim() !== (q.spec.starter ?? '').trim();
     case 'hotspot': return a.point !== null;
     case 'flashcard': return true;
+    case 'parametric':
+    case 'output':
+    case 'dictation': return a.text.trim() !== '';
+    case 'multi_part': return a.parts.some((p, i) => hasAnswer(partQuestion(q, i), p));
+    case 'categorize':
+    case 'image_label': return a.map.some((m) => m !== null);
+    case 'spot_error': return a.none || a.picks.length > 0;
+    case 'table':
+    case 'constraint': return a.blanks.some((b) => b.trim());
+    case 'list_recall': return a.entries.length > 0 || a.text.trim() !== '';
+    case 'parsons': return a.placed.length > 0;
+    case 'sql': return a.code.trim() !== '';
+    case 'speaking': return a.seconds > 0 || a.text.trim() !== '';
+    case 'drill': return a.started !== null;
   }
 }
 
@@ -93,18 +132,35 @@ export function toResponse(q: PublicQuestion, a: Answer): unknown {
     case 'code': return { code: a.code };
     case 'hotspot': return { x: a.point?.x ?? null, y: a.point?.y ?? null };
     case 'flashcard': return {};
+    case 'parametric': return { value: a.text, seed: q.spec.seed };
+    case 'multi_part': return { parts: a.parts.map((p, i) => toResponse(partQuestion(q, i), p)) };
+    case 'categorize':
+    case 'image_label': return { map: a.map };
+    case 'spot_error': return { picks: a.picks, fixes: Object.fromEntries(a.picks.map((i) => [i, a.fixes[i] ?? ''])), none: a.none };
+    case 'table': return { blanks: a.blanks };
+    case 'list_recall': return { entries: a.text.trim() ? [...a.entries, a.text.trim()] : a.entries };
+    case 'constraint': return { values: a.blanks };
+    case 'output':
+    case 'dictation': return { text: a.text };
+    case 'parsons': return { order: a.placed.map((p) => p.i), indents: a.placed.map((p) => p.indent) };
+    case 'sql': return { sql: a.code };
+    case 'speaking': return { transcript: a.text, seconds: a.seconds };
+    case 'drill': return { blanks: a.blanks, seed: q.spec.seed };
   }
 }
 
 /** Types whose answer is typed into a field (the runner focuses it and Enter shouldn't submit for multi-line ones). */
-export const TEXT_TYPES = new Set(['fill_blank', 'cloze', 'numeric', 'short_answer']);
-export const MULTILINE = new Set(['short_answer', 'code']);
+export const TEXT_TYPES = new Set(['fill_blank', 'cloze', 'numeric', 'short_answer', 'parametric', 'table', 'list_recall', 'constraint', 'output', 'dictation']);
+export const MULTILINE = new Set(['short_answer', 'code', 'sql', 'output', 'speaking', 'multi_part']);
 
 /** Prompt with fill-in blanks numbered (⟦n⟧ renders as a numbered slot). */
 export function numberBlanks(prompt: string) {
   let n = 0;
   return prompt.replace(/\{\{\s*blank\s*\}\}/g, () => `⟦${++n}⟧`);
 }
+
+/** The prompt as shown while answering. */
+export const displayPrompt = (q: PublicQuestion) => (q.type === 'fill_blank' || q.type === 'cloze' ? numberBlanks(q.prompt) : q.prompt);
 
 export type SetAnswer = (patch: Partial<Answer>, kind?: string, data?: unknown) => void;
 
@@ -125,7 +181,7 @@ export function answerKeys(q: PublicQuestion, a: Answer, set: SetAnswer, locked:
     k['1'] = k.t = () => set({ tf: true }, 'change', true);
     k['2'] = k.f = () => set({ tf: false }, 'change', false);
   }
-  if (q.type === 'matching') {
+  if (q.type === 'matching' || q.type === 'image_label') {
     const rows = a.map.length;
     for (let i = 1; i <= Math.min(9, ord.rights.length); i++)
       k[String(i)] = () => set({ ...assign(a, a.cursor, ord.rights[i - 1]), cursor: Math.min(rows - 1, a.cursor + 1) }, 'change', [a.cursor, ord.rights[i - 1]]);
@@ -140,6 +196,34 @@ export function answerKeys(q: PublicQuestion, a: Answer, set: SetAnswer, locked:
     k['alt+ArrowDown'] = () => move(a, set, a.cursor, a.cursor + 1);
     k['alt+ArrowUp'] = () => move(a, set, a.cursor, a.cursor - 1);
   }
+  if (q.type === 'multi_part' && (q.spec.stimulus_mode === 'read' || a.plays)) {
+    const i = a.cursor;
+    return answerKeys(partQuestion(q, i), a.parts[i], (patch, kind, data) => set({ parts: a.parts.map((p, j) => (j === i ? { ...p, ...patch } : p)) }, kind, data), false);
+  }
+  if (q.type === 'categorize') {
+    const rows = shuffleFor(q.id, q.spec.items.length, 4);
+    q.spec.categories.forEach((_: string, c: number) => {
+      k[String(c + 1)] = () => { const map = [...a.map]; map[rows[a.cursor]] = c; set({ map, cursor: Math.min(rows.length - 1, a.cursor + 1) }, 'change', [rows[a.cursor], c]); };
+    });
+    k.ArrowDown = () => set({ cursor: Math.min(rows.length - 1, a.cursor + 1) });
+    k.ArrowUp = () => set({ cursor: Math.max(0, a.cursor - 1) });
+  }
+  if (q.type === 'parsons') {
+    const left = shuffleFor(q.id, q.spec.pool.length, 5).filter((i) => !a.placed.some((p) => p.i === i));
+    left.slice(0, 9).forEach((i, n) => { k[String(n + 1)] = () => set({ placed: [...a.placed, { i, indent: a.placed.at(-1)?.indent ?? 0 }], cursor: a.placed.length }, 'change', i); });
+    if (a.placed.length) {
+      const c = Math.min(a.cursor, a.placed.length - 1);
+      const swap = (to: number) => { if (to < 0 || to >= a.placed.length) return; const p = [...a.placed]; [p[c], p[to]] = [p[to], p[c]]; set({ placed: p, cursor: to }, 'change', [c, to]); };
+      const shift = (by: number) => set({ placed: a.placed.map((p, j) => (j === c ? { ...p, indent: Math.max(0, Math.min(8, p.indent + by)) } : p)) }, 'change');
+      k.ArrowDown = () => set({ cursor: Math.min(a.placed.length - 1, c + 1) });
+      k.ArrowUp = () => set({ cursor: Math.max(0, c - 1) });
+      k['alt+ArrowDown'] = () => swap(c + 1);
+      k['alt+ArrowUp'] = () => swap(c - 1);
+      k.Backspace = () => set({ placed: a.placed.filter((_, j) => j !== c), cursor: Math.max(0, c - 1) }, 'change');
+      if (q.spec.indent) { k.ArrowLeft = () => shift(-1); k.ArrowRight = () => shift(1); }
+    }
+  }
+  if (q.type === 'drill' && !a.started) k.Enter = () => set({ started: Date.now(), cursor: 0 }, 'type');
   return k;
 }
 
@@ -158,7 +242,7 @@ function move(a: Answer, set: SetAnswer, from: number, to: number) {
   set({ order, cursor: to, moved: true }, 'change', [from, to]);
 }
 
-const tone = (state: 'idle' | 'chosen' | 'right' | 'wrong' | 'dim') =>
+export const tone = (state: 'idle' | 'chosen' | 'right' | 'wrong' | 'dim') =>
   ({
     idle: 'border-line hover:border-line-strong hover:bg-hover',
     chosen: 'border-accent/70 bg-accent-soft',
@@ -171,10 +255,39 @@ const tone = (state: 'idle' | 'chosen' | 'right' | 'wrong' | 'dim') =>
  * The answer input for any type. With `result`, it shows the correct answer inline.
  * `reveal` is the flashcard back-side toggle. `firstField` receives the first text field for focusing.
  */
-export function AnswerInput({ q, a, set, result, locked, firstField, revealed }: {
+export function AnswerInput(props: AnswerInputProps) {
+  // The answer key is shown as a right answer.
+  const keyed = props.result?.key ? keyAnswer(props.q, props.a, props.result) : null;
+  return <Input {...props} {...keyed} />;
+}
+
+function keyAnswer(q: PublicQuestion, a: Answer, r: SubmitResult): { a: Answer; result: SubmitResult } | null {
+  const k = r.answer;
+  const n = (len: number) => [...Array(len).keys()];
+  const yes = (len: number) => Array(len).fill(true);
+  const ok = (patch: Partial<Answer>, detail?: unknown) => ({ a: { ...a, ...patch }, result: { ...r, score: 1, correct: true, detail } });
+  switch (q.type) {
+    case 'mcq_single': return ok({ choice: k.correct });
+    case 'mcq_multi': return ok({ choices: k.correct });
+    case 'true_false': return ok({ tf: k.correct });
+    case 'fill_blank':
+    case 'cloze': return ok({ blanks: k.blanks.map((b: any) => b.accept[0]) }, { blanks: yes(k.blanks.length) });
+    case 'numeric':
+    case 'parametric': return ok({ text: String(k.answer) });
+    case 'matching': return ok({ map: n(k.pairs.length) }, { pairs: yes(k.pairs.length) });
+    case 'ordering': return ok({ order: n(k.items.length) }, { positions: yes(k.items.length) });
+    default: return null;
+  }
+}
+
+interface AnswerInputProps {
   q: PublicQuestion; a: Answer; set: SetAnswer; result?: SubmitResult | null; locked?: boolean;
   firstField?: MutableRefObject<any>; revealed?: boolean;
-}) {
+  /** A timed drill ran out. */
+  onTimeUp?: () => void;
+}
+
+function Input({ q, a, set, result, locked, firstField, revealed, onTimeUp }: AnswerInputProps) {
   const ord = displayOrder(q);
   const done = !!result || !!locked;
 
@@ -247,6 +360,7 @@ export function AnswerInput({ q, a, set, result, locked, firstField, revealed }:
     }
 
     case 'numeric':
+    case 'parametric':
       return (
         <div className="flex items-center gap-3 flex-wrap">
           <input
@@ -295,10 +409,13 @@ export function AnswerInput({ q, a, set, result, locked, firstField, revealed }:
 
     case 'code':
       return <CodeAnswer q={q} a={a} set={set} result={result} done={done} />;
+
+    default:
+      return <ExtraInput q={q} a={a} set={set} result={result} done={done} firstField={firstField} onTimeUp={onTimeUp} />;
   }
 }
 
-function Matching({ q, a, set, result, done, rights }: { q: PublicQuestion; a: Answer; set: SetAnswer; result?: SubmitResult | null; done: boolean; rights: number[] }) {
+export function Matching({ q, a, set, result, done, rights }: { q: PublicQuestion; a: Answer; set: SetAnswer; result?: SubmitResult | null; done: boolean; rights: number[] }) {
   const pos = new Map(rights.map((r, i) => [r, i + 1]));
   return (
     <div className="grid grid-cols-[1fr_1fr] gap-6 max-sm:grid-cols-1">

@@ -1,7 +1,7 @@
 import { type DB, now } from './db.ts';
 import { studyDay, endOfStudyDay, limits, cardRetrievability, fsrsDecay } from './srs.ts';
 import type { Tags } from './tags.ts';
-import { clozeParts } from './qtypes.ts';
+import { describeAnswer, publicPrompt } from './qtypes.ts';
 import { links, webOrigin } from './links.ts';
 
 export class Stats {
@@ -38,7 +38,7 @@ export class Stats {
     const due = (this.db.prepare(`SELECT COUNT(*) n FROM srs_cards c JOIN questions q ON q.id = c.question_id WHERE ${active} AND c.due <= ?`).get(endOfStudyDay(at)) as { n: number }).n;
     const unseen = (this.db.prepare(`SELECT COUNT(*) n FROM questions q WHERE ${active} AND q.id NOT IN (SELECT question_id FROM srs_cards)`).get() as { n: number }).n;
     const today = this.db
-      .prepare(`SELECT COUNT(*) n, AVG(score) acc, SUM(time_ms) t, SUM(CASE WHEN srs_before IS NULL AND rating IS NOT NULL THEN 1 ELSE 0 END) fresh FROM attempts WHERE study_day = ?`)
+      .prepare(`SELECT COUNT(*) n, AVG(CASE WHEN retry = 0 THEN score END) acc, SUM(time_ms) t, SUM(CASE WHEN srs_before IS NULL AND rating IS NOT NULL THEN 1 ELSE 0 END) fresh FROM attempts WHERE study_day = ?`)
       .get(day) as { n: number; acc: number | null; t: number | null; fresh: number | null };
     const counts = this.db
       .prepare(
@@ -52,7 +52,7 @@ export class Stats {
       .get() as Record<string, number>;
     const since = at - 120 * 864e5;
     const calendar = this.db
-      .prepare(`SELECT study_day day, COUNT(*) n, AVG(score) acc FROM attempts WHERE answered_at >= ? GROUP BY study_day ORDER BY study_day`)
+      .prepare(`SELECT study_day day, COUNT(*) n, AVG(CASE WHEN retry = 0 THEN score END) acc FROM attempts WHERE answered_at >= ? GROUP BY study_day ORDER BY study_day`)
       .all(since);
     return {
       due,
@@ -95,7 +95,7 @@ export class Stats {
       const ids = this.tags.descendantIds(r.tag_id);
       tagFilter = `AND a.question_id IN (SELECT question_id FROM question_tags WHERE tag_id IN (${ids.join(',')}))`;
     }
-    const base = `FROM attempts a JOIN questions q ON q.id = a.question_id WHERE a.score IS NOT NULL AND a.answered_at >= ? ${tagFilter}`;
+    const base = `FROM attempts a JOIN questions q ON q.id = a.question_id WHERE a.score IS NOT NULL AND a.retry = 0 AND a.answered_at >= ? ${tagFilter}`;
     const overall = this.db
       .prepare(
         `SELECT COUNT(*) attempts, AVG(a.score) accuracy, AVG(a.time_ms) avg_ms, AVG(a.hints_used > 0) hint_rate,
@@ -150,24 +150,14 @@ export class Stats {
     return rows.map((r) => {
       const spec = JSON.parse(r.spec);
       const resp = JSON.parse(r.response);
-      let given: unknown = resp, expected: unknown = spec;
-      if (r.type === 'mcq_single') { given = spec.options[resp.choice] ?? null; expected = spec.options[spec.correct]; }
-      else if (r.type === 'mcq_multi') { given = resp.choices.map((i: number) => spec.options[i]); expected = spec.correct.map((i: number) => spec.options[i]); }
-      else if (r.type === 'true_false') { given = resp.value; expected = spec.correct; }
-      else if (r.type === 'fill_blank') { given = resp.blanks; expected = spec.blanks.map((b: any) => b.accept); }
-      else if (r.type === 'numeric') { given = resp.value; expected = spec.answer; }
-      else if (r.type === 'short_answer') { given = resp.text; expected = spec.model_answer; }
-      else if (r.type === 'flashcard') { given = '(self-rated)'; expected = spec.back; }
-      else if (r.type === 'matching') {
-        const rights = [...spec.pairs.map((p: any) => p.right), ...(spec.distractors ?? [])];
-        given = spec.pairs.map((p: any, i: number) => `${p.left} → ${resp.map[i] == null ? '(none)' : rights[resp.map[i]]}`);
-        expected = spec.pairs.map((p: any) => `${p.left} → ${p.right}`);
-      } else if (r.type === 'ordering') { given = resp.order.map((i: number) => spec.items[i]); expected = spec.items; }
-      else if (r.type === 'cloze') { given = resp.blanks; expected = clozeParts(r.prompt).map((p) => p.accept); }
-      else if (r.type === 'code') { given = resp.code; expected = spec.reference_solution ?? `${spec.tests?.length ?? 0} tests`; }
-      else if (r.type === 'hotspot') { given = { x: resp.x, y: resp.y }; expected = spec.regions; }
+      let given: unknown = resp, expected: unknown = spec, prompt = r.prompt;
+      // An old answer may not fit a question that was edited since; show it raw then.
+      try {
+        ({ given, expected } = describeAnswer(r.type, spec, resp, r.prompt));
+        if (r.type === 'parametric') prompt = publicPrompt(r.type, r.prompt, spec, resp.seed);
+      } catch {}
       return {
-        attempt_id: r.attempt_id, question_id: r.question_id, type: r.type, tags: r.tags?.split(', ') ?? [], prompt: r.prompt,
+        attempt_id: r.attempt_id, question_id: r.question_id, type: r.type, tags: r.tags?.split(', ') ?? [], prompt,
         given, expected, score: r.score, confidence: r.confidence, time_ms: r.time_ms, feedback: r.feedback ?? undefined,
       };
     });
@@ -179,8 +169,8 @@ export class Stats {
     const rows = this.db
       .prepare(
         `SELECT t.id, t.path, t.name, a.theta, a.n,
-           (SELECT AVG(x.score) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL AND x.answered_at >= ?) recent_acc,
-           (SELECT AVG(x.score) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL AND x.answered_at >= ? AND x.answered_at < ?) prior_acc,
+           (SELECT AVG(x.score) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL AND x.retry = 0 AND x.answered_at >= ?) recent_acc,
+           (SELECT AVG(x.score) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL AND x.retry = 0 AND x.answered_at >= ? AND x.answered_at < ?) prior_acc,
            (SELECT AVG(x.time_ms) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.score IS NOT NULL) avg_ms,
            (SELECT COUNT(*) FROM attempts x JOIN question_tags qt ON qt.question_id = x.question_id WHERE qt.tag_id = t.id AND x.is_correct = 0 AND x.confidence >= 3 AND x.answered_at >= ?) confident_wrong,
            NOT EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = t.id AND c.merged_into_id IS NULL) leaf
@@ -322,7 +312,7 @@ export class Stats {
       const r = this.tags.resolve(opts.tag);
       if (r.tag_id) filter = `AND a.question_id IN (SELECT question_id FROM question_tags WHERE tag_id IN (${this.tags.descendantIds(r.tag_id).join(',')}))`;
     }
-    const base = `FROM attempts a JOIN questions q ON q.id = a.question_id WHERE a.score IS NOT NULL AND a.answered_at >= ${since} ${filter}`;
+    const base = `FROM attempts a JOIN questions q ON q.id = a.question_id WHERE a.score IS NOT NULL AND a.retry = 0 AND a.answered_at >= ${since} ${filter}`;
     const all = <T,>(sql: string) => this.db.prepare(sql).all() as T[];
     const r3 = (x: number | null) => (x == null ? null : +x.toFixed(3));
     const totals = this.db.prepare(`SELECT COUNT(*) n, AVG(a.score) acc, SUM(a.time_ms) time_ms, COUNT(DISTINCT a.study_day) days, AVG(a.hints_used > 0) hint_rate ${base}`).get() as any;
@@ -360,7 +350,7 @@ export class Stats {
   coverageGaps(limit = 20) {
     return this.db
       .prepare(
-        `SELECT t.path, COUNT(q.id) questions, COUNT(DISTINCT q.difficulty) difficulty_levels, COUNT(DISTINCT q.type) types,
+        `SELECT t.path, COUNT(q.id) questions, COUNT(DISTINCT q.difficulty) difficulty_levels, COUNT(DISTINCT q.type) types, GROUP_CONCAT(DISTINCT q.type) type_list,
            MIN(q.difficulty) min_difficulty, MAX(q.difficulty) max_difficulty
          FROM tags t LEFT JOIN question_tags qt ON qt.tag_id = t.id LEFT JOIN questions q ON q.id = qt.question_id AND q.status = 'active'
          WHERE t.merged_into_id IS NULL AND NOT EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = t.id AND c.merged_into_id IS NULL)

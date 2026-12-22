@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
  * The VM context only keeps honest code tidy (no `require` or `process` in scope); it is not a
  * security boundary, since one line escapes it. The boundary is the child process:
  * - Node's permission model with nothing granted: no file reads or writes, no child processes,
- *   no workers, no native addons;
+ *   no workers, no native addons, and no node:sqlite (it opens files without asking the permission model);
  * - an empty environment, so none of the server's settings or secrets;
  * - a 64 MB heap, a per-test timeout and a hard kill after 5 s;
  * - at most two runs at a time.
@@ -89,7 +89,8 @@ export function runJs(code: string, tests: TestCase[], fn = 'solution'): Promise
   return slot(() => new Promise<RunResult>((resolve) => {
     const fail = (error: string): RunResult => ({ results: tests.map((t) => ({ pass: false, hidden: t.hidden, error, ms: 0 })), passed: 0, total: tests.length, error, logs: [] });
     // --permission with no --allow-* flags: no fs, child processes, workers, addons or WASI.
-    const child = spawn(process.execPath, ['--permission', '--max-old-space-size=64', '--stack-size=984', '-e', WORKER], {
+    // The permission model does not cover node:sqlite, which opens files on its own, so that module is switched off.
+    const child = spawn(process.execPath, ['--permission', '--no-experimental-sqlite', '--max-old-space-size=64', '--stack-size=984', '-e', WORKER], {
       env: {}, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
     let out = '', err = '', settled = false;
@@ -127,6 +128,104 @@ export function runJs(code: string, tests: TestCase[], fn = 'solution'): Promise
     });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
+  }));
+}
+
+// ---------------------------------------------------------------- SQL
+
+export interface SqlTable { columns: string[]; rows: unknown[][]; truncated?: boolean }
+export interface SqlResult {
+  /** right | wrong_order (right rows, wrong order) | wrong | error; null when there was nothing to compare with. */
+  verdict: 'right' | 'wrong_order' | 'wrong' | 'error' | null;
+  actual?: SqlTable;
+  expected?: SqlTable;
+  /** The tables the setup made (first rows), to show next to the question. */
+  tables: (SqlTable & { name: string })[];
+  error?: string;
+  /** The question's own setup or solution failed, not the answer. */
+  setup_failed?: boolean;
+}
+
+/**
+ * The worker is our own code: only SQL text comes from outside, so the boundary is SQLite's own. Every database is in
+ * memory; an authorizer refuses ATTACH, DETACH and PRAGMA in the setup (VACUUM INTO attaches, so it fails too) and
+ * everything except reading in the queries. Extensions stay off and SQLite's heap is capped.
+ */
+const SQL_WORKER = `
+const { DatabaseSync, constants: c } = require('node:sqlite');
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => { input += d; });
+process.stdin.on('end', () => {
+const { setup, answer, solution, ordered } = JSON.parse(input);
+const MAX = 1000, SHOW = 50;
+const send = (o) => process.stdout.write(JSON.stringify(o));
+const db = new DatabaseSync(':memory:', { allowExtension: false });
+if (typeof db.setAuthorizer !== 'function') { send({ verdict: 'error', tables: [], setup_failed: true, error: 'SQL questions need Node 24.10 or newer.' }); return; }
+db.exec('PRAGMA hard_heap_limit = 50000000');
+const cell = (v) => typeof v === 'bigint' ? Number(v) : v instanceof Uint8Array ? 'x' + Buffer.from(v).toString('hex').slice(0, 200) : typeof v === 'string' ? v.slice(0, 500) : v;
+const run = (sql, max) => {
+  const st = db.prepare(sql);
+  const columns = st.columns().map((x) => x.name);
+  if (!columns.length) throw new Error('Write a query that returns rows (SELECT).');
+  st.setReturnArrays(true);
+  const rows = [];
+  for (const r of st.iterate()) { if (rows.length >= max) return { columns, rows, truncated: true }; rows.push(r.map(cell)); }
+  return { columns, rows };
+};
+const deny = new Set([c.SQLITE_ATTACH, c.SQLITE_DETACH, c.SQLITE_PRAGMA]);
+const reads = new Set([c.SQLITE_SELECT, c.SQLITE_READ, c.SQLITE_FUNCTION, c.SQLITE_RECURSIVE]);
+let tables = [];
+try {
+  db.setAuthorizer((a) => (deny.has(a) ? c.SQLITE_DENY : c.SQLITE_OK));
+  db.exec(setup);
+  db.setAuthorizer((a) => (reads.has(a) ? c.SQLITE_OK : c.SQLITE_DENY));
+  tables = run("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY rootpage", 12).rows
+    .map(([name]) => ({ name, ...run('SELECT * FROM "' + String(name).replaceAll('"', '""') + '"', 12) }));
+} catch (e) { send({ verdict: 'error', tables: [], setup_failed: true, error: 'setup_sql: ' + e.message }); return; }
+let expected = null;
+if (solution) try { expected = run(solution, MAX); } catch (e) { send({ verdict: 'error', tables, setup_failed: true, error: 'solution_sql: ' + e.message }); return; }
+if (answer === null) { send({ verdict: null, tables, expected: expected && { ...expected, rows: expected.rows.slice(0, SHOW) } }); return; }
+const readable = (m) => (/not authorized|authorization denied/.test(m) ? 'Only reading is allowed here: write a SELECT.' : m);
+let actual;
+try { actual = run(answer, MAX); } catch (e) { send({ verdict: 'error', tables, error: readable(e.message), expected: expected ?? undefined }); return; }
+const key = (r) => JSON.stringify(r.map((v) => (typeof v === 'number' ? Math.round(v * 1e6) / 1e6 : v)));
+let verdict = null;
+if (expected) {
+  const a = actual.rows.map(key), b = expected.rows.map(key);
+  const same = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+  const shape = actual.columns.length === expected.columns.length && !actual.truncated === !expected.truncated;
+  verdict = !shape ? 'wrong' : same(a, b) ? 'right' : same([...a].sort(), [...b].sort()) ? (ordered ? 'wrong_order' : 'right') : 'wrong';
+}
+const cut = (t) => ({ columns: t.columns, rows: t.rows.slice(0, SHOW), truncated: t.rows.length > SHOW || !!t.truncated });
+send({ verdict, tables, actual: cut(actual), expected: expected ? cut(expected) : undefined });
+});
+`;
+
+/**
+ * Run a query against a fresh in-memory database and compare its rows with the solution's. `answer` null only runs the
+ * setup and solution; `solution` null only runs the answer.
+ */
+export function runSql(setup: string, answer: string | null, solution: string | null, ordered = false): Promise<SqlResult> {
+  const failed = (error: string): SqlResult => ({ verdict: 'error', tables: [], error });
+  if (setup.length > 50_000 || (answer?.length ?? 0) > 10_000 || (solution?.length ?? 0) > 10_000) return Promise.resolve(failed('The SQL is too long.'));
+  if (answer !== null && !answer.trim()) return Promise.resolve(failed('Write a query first.'));
+  return slot(() => new Promise<SqlResult>((resolve) => {
+    const child = spawn(process.execPath, ['--no-warnings', '--permission', '--max-old-space-size=64', '-e', SQL_WORKER], { env: {}, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    let out = '', settled = false;
+    const done = (r: SqlResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(kill);
+      child.kill('SIGKILL');
+      resolve(r);
+    };
+    const kill = setTimeout(() => done(failed('Timed out after 5 s. Is a join condition missing, or a recursive query endless?')), 5000);
+    child.stdout.setEncoding('utf8').on('data', (d: string) => { out += d; if (out.length > MAX_OUTPUT) done(failed('The result is too large.')); });
+    child.on('error', (e) => done(failed(e.message)));
+    child.on('close', () => { try { done(JSON.parse(out)); } catch { done(failed('The query stopped unexpectedly (probably out of memory).')); } });
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ setup, answer, solution, ordered }));
   }));
 }
 

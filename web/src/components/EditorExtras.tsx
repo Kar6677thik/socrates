@@ -57,7 +57,7 @@ export function PromptField({ value, onChange, rows = 5, mono = true }: { value:
   );
 }
 
-const Remove = ({ onClick, disabled, label = 'Remove' }: { onClick: () => void; disabled?: boolean; label?: string }) => (
+export const Remove = ({ onClick, disabled, label = 'Remove' }: { onClick: () => void; disabled?: boolean; label?: string }) => (
   <button type="button" className="text-faint hover:text-text disabled:opacity-30 px-1 shrink-0" onClick={onClick} disabled={disabled} aria-label={label}>×</button>
 );
 
@@ -189,11 +189,30 @@ export function CodeForm({ s, spec }: { s: any; spec: (p: any) => void }) {
 
 interface Region { x: number; y: number; w: number; h: number; label?: string }
 
+export function ImageField({ s, spec }: { s: any; spec: (p: any) => void }) {
+  const [busy, setBusy] = useState(false);
+  const pick = async (f?: File) => {
+    if (!f) return;
+    setBusy(true);
+    try { spec({ image: await uploadImage(f) }); } catch (e: any) { toast(e.message, 'bad'); } finally { setBusy(false); }
+  };
+  return (
+    <Field label="Image" hint="Upload, paste a /media URL, or an https link.">
+      <div className="flex gap-2">
+        <input className="field h-9" value={s.image ?? ''} placeholder="/media/… or https://…" onChange={(e) => spec({ image: e.target.value })} />
+        <label className="inline-flex items-center h-9 px-3 rounded-lg border border-line bg-panel hover:border-line-strong text-[13px] cursor-pointer whitespace-nowrap">
+          {busy ? 'Uploading…' : 'Upload'}
+          <input type="file" accept="image/*" className="hidden" onChange={(e) => pick(e.target.files?.[0])} />
+        </label>
+      </div>
+    </Field>
+  );
+}
+
 export function HotspotForm({ s, spec }: { s: any; spec: (p: any) => void }) {
   const regions: Region[] = s.regions ?? [];
   const box = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
-  const [busy, setBusy] = useState(false);
   const rel = (e: { clientX: number; clientY: number }) => {
     const r = box.current!.getBoundingClientRect();
     return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) };
@@ -201,11 +220,6 @@ export function HotspotForm({ s, spec }: { s: any; spec: (p: any) => void }) {
   const norm = (d: NonNullable<typeof drag>): Region => ({
     x: +Math.min(d.x0, d.x1).toFixed(4), y: +Math.min(d.y0, d.y1).toFixed(4), w: +Math.abs(d.x1 - d.x0).toFixed(4), h: +Math.abs(d.y1 - d.y0).toFixed(4),
   });
-  const pick = async (f?: File) => {
-    if (!f) return;
-    setBusy(true);
-    try { spec({ image: await uploadImage(f) }); } catch (e: any) { toast(e.message, 'bad'); } finally { setBusy(false); }
-  };
   const rect = (r: Region, i: number | null, children?: ReactNode) => (
     <div key={i ?? 'draft'} className="absolute border-2 rounded" style={{ left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%`, borderColor: 'var(--accent)', background: 'var(--accent-soft)' }}>
       {children}
@@ -213,15 +227,7 @@ export function HotspotForm({ s, spec }: { s: any; spec: (p: any) => void }) {
   );
   return (
     <>
-      <Field label="Image" hint="Upload, paste a /media URL, or an https link.">
-        <div className="flex gap-2">
-          <input className="field h-9" value={s.image ?? ''} placeholder="/media/… or https://…" onChange={(e) => spec({ image: e.target.value })} />
-          <label className="inline-flex items-center h-9 px-3 rounded-lg border border-line bg-panel hover:border-line-strong text-[13px] cursor-pointer whitespace-nowrap">
-            {busy ? 'Uploading…' : 'Upload'}
-            <input type="file" accept="image/*" className="hidden" onChange={(e) => pick(e.target.files?.[0])} />
-          </label>
-        </div>
-      </Field>
+      <ImageField s={s} spec={spec} />
       {s.image && (
         <Field label="Correct regions" hint="Drag on the image to draw a region. A click inside any region counts as correct.">
           <div

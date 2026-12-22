@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { type DB, tx, now, getSetting } from './db.ts';
 import { Tags, type Suggestion } from './tags.ts';
-import { SPECS, QTYPES, type QType, checkSpec, answerKey, searchBody, publicSpec, clozeParts, clozePublicPrompt } from './qtypes.ts';
+import { SPECS, QTYPES, type QType, checkSpec, answerKey, searchBody, publicSpec, publicPrompt } from './qtypes.ts';
+import { runSql } from './coderun.ts';
 import { contentHash, textVector, cosine, ftsQuery, searchWords, normalizeText } from './text.ts';
 import { embed, embedText, toBlob, fromBlob, dot } from './embed.ts';
 
@@ -29,6 +30,7 @@ function coreAnswer(type: QType, spec: any): string {
     case 'cloze': return '';
     case 'code': return spec.reference_solution ?? '';
     case 'hotspot': return JSON.stringify(spec.regions);
+    default: return answerKey(type, spec);
   }
 }
 
@@ -172,6 +174,10 @@ export class Questions {
     }
     const cross = checkSpec(q.type, q.prompt, spec.data);
     if (cross) return { ok: false, errors: [cross] };
+    // Explanations and hints of changing-number questions use the same placeholders as the prompt.
+    if (q.type === 'parametric')
+      for (const [name, text] of [['explanation', q.explanation], ...(q.hints ?? []).map((h) => ['hints', h])] as [string, string | undefined][])
+        try { if (text) publicPrompt(q.type, text, spec.data, 1); } catch (e: any) { return { ok: false, errors: [`${name}: ${e.message}`] }; }
     return { ok: true, q, spec: spec.data };
   }
 
@@ -205,14 +211,13 @@ export class Questions {
     return ids.map((id) => byId.get(id)!).filter(Boolean);
   }
 
-  /** What the quiz UI sees before answering: no answers. */
-  toPublic(q: Question) {
+  /** What the quiz UI sees before answering: no answers. `seed` picks the numbers of types that change every run. */
+  toPublic(q: Question, seed = 0) {
     return {
       id: q.id,
       type: q.type,
-      // Cloze answers live in the prompt itself, so they are swapped for blanks here.
-      prompt: q.type === 'cloze' ? clozePublicPrompt(q.prompt) : q.prompt,
-      spec: q.type === 'cloze' ? { blanks: clozeParts(q.prompt).length } : publicSpec(q.type, q.spec),
+      prompt: publicPrompt(q.type, q.prompt, q.spec, seed),
+      spec: publicSpec(q.type, q.spec, seed, q.prompt),
       hints: q.hints.length,
       difficulty: q.difficulty,
       group_id: q.group_id,
@@ -346,7 +351,29 @@ export class Questions {
   async addAsync(items: unknown[], opts: Parameters<Questions['add']>[1] = {}) {
     const texts = items.map((it: any) => (typeof it?.prompt === 'string' ? embedText(it.prompt) : ''));
     const vecs = await embed(texts.map((t) => t || ' ')).catch(() => null);
-    return this.add(items, { ...opts, vectors: vecs ?? undefined });
+    const problems = await Promise.all(items.map((it) => this.runProblem(it)));
+    return this.add(items, { ...opts, vectors: vecs ?? undefined, problems });
+  }
+
+  /** SQL questions are only as good as their solution: run it before saving. Returns what is wrong, or null. */
+  async runProblem(item: unknown): Promise<string | null> {
+    if ((item as any)?.type !== 'sql') return null;
+    const v = this.validate(item);
+    if (!v.ok) return null; // reported by add/update
+    const r = await runSql(v.spec.setup_sql, null, v.spec.solution_sql);
+    if (r.error) return r.error;
+    return r.expected?.rows.length ? null : 'solution_sql returns no rows, so a wrong query could pass; add rows it finds';
+  }
+
+  /** update(), first running an edited SQL question's solution. */
+  async updateAsync(id: number, patch: Record<string, unknown>, opts: Parameters<Questions['update']>[2] = {}) {
+    const cur = this.get(id);
+    const type = patch.type ?? cur?.type;
+    if (cur && type === 'sql') {
+      const p = await this.runProblem({ type, prompt: cur.prompt, tags: ['x'], ...(cur.type === 'sql' ? cur.spec : {}), ...patch });
+      if (p) throw new Error(`Invalid edit: ${p}`);
+    }
+    return this.update(id, patch, opts);
   }
 
   /** Fill in missing embeddings (after edits, or questions added while the model was unavailable). */
@@ -377,7 +404,7 @@ export class Questions {
    * Bulk add. Each item succeeds or fails on its own. Never creates tags.
    * Order of checks: schema -> client_ref (idempotency) -> tags -> exact hash -> similarity.
    */
-  add(items: unknown[], opts: { actor?: string; dryRun?: boolean; status?: 'draft' | 'active'; vectors?: (Float32Array | null)[] } = {}): AddResult[] {
+  add(items: unknown[], opts: { actor?: string; dryRun?: boolean; status?: 'draft' | 'active'; vectors?: (Float32Array | null)[]; problems?: (string | null)[] } = {}): AddResult[] {
     if (items.length > MAX_BATCH) throw new Error(`At most ${MAX_BATCH} questions per call (got ${items.length}). Split the batch.`);
     const actor = opts.actor ?? 'user';
     const status = opts.status ?? (actor.startsWith('agent') && getSetting(this.db, 'agent_drafts', true) ? 'draft' : 'active');
@@ -388,6 +415,7 @@ export class Questions {
       items.forEach((item, index) => {
         const v = this.validate(item);
         if (!v.ok) return results.push({ index, status: 'invalid', errors: v.errors });
+        if (opts.problems?.[index]) return results.push({ index, status: 'invalid', errors: [opts.problems[index]!] });
         const { q, spec } = v;
 
         if (q.client_ref) {

@@ -2,6 +2,8 @@
 import { deflateSync, crc32 } from 'node:zlib';
 import { App } from './app.ts';
 import { saveImage } from './media.ts';
+import { TYPE_DOCS } from './qtype-docs.ts';
+import { isExtra } from './qtypes.ts';
 
 /** Draw a small PNG (no dependencies): three shapes on a light background, for the hotspot sample. */
 function shapesPng(): Uint8Array {
@@ -40,6 +42,7 @@ const tags = [
   'Science > Physics > Mechanics',
   'Science > Biology > Cells',
   'Geography > Capitals',
+  'Samples > Question Types',
 ];
 for (const t of tags) app.tags.create(t);
 
@@ -69,9 +72,15 @@ const more = [
   { type: 'hotspot', prompt: 'Click the **circle**.', image: shapes, regions: [{ x: 0.385, y: 0.27, w: 0.23, h: 0.46, label: 'circle' }], tags: ['math > linear algebra'], difficulty: 1 },
 ];
 
+// One of each newer type, from the examples agents get.
+const examples = Object.entries(TYPE_DOCS).filter(([t]) => isExtra(t)).map(([type, d]) => ({
+  type, ...d.example, ...(type === 'image_label' ? { image: shapes } : {}), tags: ['samples > question types'], difficulty: 2, client_ref: `seed-type-${type}`,
+}));
+
 const res = [
   ...app.questions.add(items.map((q, i) => ({ ...q, client_ref: `seed-${i}` })), { actor: 'user', status: 'active' }),
   ...app.questions.add(more.map((q, i) => ({ ...q, client_ref: `seed-p3-${i}` })), { actor: 'user', status: 'active' }),
+  ...(await app.questions.addAsync(examples, { actor: 'user', status: 'active' })),
 ];
 const counts: Record<string, number> = {};
 for (const r of res) counts[r.status] = (counts[r.status] ?? 0) + 1;

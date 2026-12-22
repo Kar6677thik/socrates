@@ -78,6 +78,9 @@ test('code runner: escaping the VM context still cannot touch the host', async (
   assert.equal(write.results[0].actual, '"ERR_ACCESS_DENIED"');
   const spawnIt = await probe(`p.getBuiltinModule('node:child_process').execSync('echo hi').toString()`);
   assert.equal(spawnIt.results[0].actual, '"ERR_ACCESS_DENIED"');
+  // node:sqlite opens files without asking the permission model, so it must not be loadable at all.
+  const sqlite = await probe(`(() => { const m = p.getBuiltinModule('node:sqlite'); return m ? new m.DatabaseSync(':memory:') && 'sqlite works' : 'none'; })()`);
+  assert.equal(sqlite.results[0].actual, '"none"');
   const env = await probe(`Object.keys(p.env).filter((k) => /SOCRATES|TOKEN|SECRET|PASSWORD/i.test(k)).length`);
   assert.equal(env.results[0].actual, '0');
   const mem = await runJs('function solution() { const a = []; while (true) a.push(new Array(1e6).fill(1)); }', [{ args: [], expected: 1 }]);
