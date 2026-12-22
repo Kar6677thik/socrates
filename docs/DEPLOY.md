@@ -4,7 +4,7 @@ Socrates runs in k3s on Megatron as a hand-reviewed namespace, set up the same w
 
 | | Address | Who can reach it | Auth |
 |---|---|---|---|
-| UI + API | `https://socrates.tailf67d61.ts.net` | your devices on the tailnet (`tailscale serve`, tailnet policy grant) | password + authenticator code |
+| UI + API | `https://socrates.<tailnet>.ts.net` | your devices on the tailnet (`tailscale serve`, tailnet policy grant) | password + authenticator code |
 | MCP | `https://socrates-mcp.karthiksurkanti.in/mcp` | the internet, through the Cloudflare tunnel, **only** `/mcp` and `/.well-known/oauth-protected-resource[/mcp]` | Orbit Identity OAuth, owner only |
 
 The two are separate listeners in one process (`:8080` and `:8081`). The MCP listener answers 404 to everything except those paths, so even a wrong tunnel rule can't expose the UI.
@@ -73,7 +73,9 @@ Socrates refuses to start if the file has no P-256 key or contains a private key
 
 ```bash
 kubectl get svc -A -o wide | grep '10.43.0.10'        # 10.43.0.105 must be free
-sed "s/IMAGE_DIGEST/<digest from step 1>/" deploy/socrates.yaml > /tmp/socrates.yaml
+TAILNET=$(tailscale status --json | sed -n 's/^ *"MagicDNSSuffix": "\([^.]*\)\..*/\1/p' | head -n1)
+sed "s/IMAGE_DIGEST/<digest from step 1>/; s/TAILNET_NAME/${TAILNET:?}/" deploy/socrates.yaml > /tmp/socrates.yaml
+grep -nE 'IMAGE_DIGEST|TAILNET_NAME' /tmp/socrates.yaml   # must print nothing
 kubectl apply --dry-run=server -f /tmp/socrates.yaml
 kubectl apply -f /tmp/socrates.yaml
 kubectl -n socrates rollout status deploy/socrates
@@ -89,7 +91,7 @@ kubectl -n socrates rollout status deploy/socrates
    sudo tailscale serve --service=svc:socrates --https=443 http://10.43.0.105:8080
    tailscale funnel status        # socrates must NOT be listed
    ```
-3. Open `https://socrates.tailf67d61.ts.net` and sign in.
+3. Open `https://socrates.<tailnet>.ts.net` and sign in.
 
 Never use `tailscale funnel` for Socrates.
 
@@ -114,7 +116,7 @@ Done in the Orbit Cloud thread, with your OK, in this order:
      service: http_status:404
    ```
    then `cloudflared tunnel route dns main socrates-mcp.karthiksurkanti.in` and restart `cloudflared-main-slate-web.service`. Also add the `deploy/routes.json` entry and the uptime probe on the protected-resource URL.
-3. **Connect:** in Claude, Settings → Connectors → Add custom connector → `https://socrates-mcp.karthiksurkanti.in/mcp`. Sign in and consent on `auth.tailf67d61.ts.net` from a tailnet device. Check that the consent screen offers only `socrates.*`, and that revoking in Orbit → Identity cuts access.
+3. **Connect:** in Claude, Settings → Connectors → Add custom connector → `https://socrates-mcp.karthiksurkanti.in/mcp`. Sign in and consent on `auth.<tailnet>.ts.net` from a tailnet device. Check that the consent screen offers only `socrates.*`, and that revoking in Orbit → Identity cuts access.
 
 ## 6. Backups
 
@@ -140,8 +142,8 @@ Test this once before relying on it. Steps are at the top of `deploy/restore.yam
 
 ## 7. Checks after install
 
-- From your laptop: the UI without a session shows the sign-in screen; `curl https://socrates.tailf67d61.ts.net/api/home` returns 401.
-- A different Host is refused: `curl -k -H 'Host: x' https://socrates.tailf67d61.ts.net/api/home` → 403.
+- From your laptop: the UI without a session shows the sign-in screen; `curl https://socrates.<tailnet>.ts.net/api/home` returns 401.
+- A different Host is refused: `curl -k -H 'Host: x' https://socrates.<tailnet>.ts.net/api/home` → 403.
 - `kubectl auth can-i --list --as=system:serviceaccount:socrates:socrates -n socrates` shows nothing beyond the defaults.
 - No egress from the pod: `kubectl -n socrates exec deploy/socrates -- node -e "fetch('https://example.com').then(()=>console.log('OPEN'),()=>console.log('blocked'))"` prints `blocked`.
 - After step 5: `curl -s https://socrates-mcp.karthiksurkanti.in/.well-known/oauth-protected-resource` shows the metadata, `curl -si https://socrates-mcp.karthiksurkanti.in/mcp` returns 401 with `WWW-Authenticate`, and `https://socrates-mcp.karthiksurkanti.in/` returns 404.
