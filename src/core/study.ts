@@ -1,8 +1,10 @@
 import { z } from 'zod';
 import { type DB, tx, now, idSet } from './db.ts';
 import { Questions, type Question } from './questions.ts';
-import { QTYPES, type QType, autoGrade, RESPONSES, AUTO_GRADED, codeAutoGraded, clozeParts, type GradeResult } from './qtypes.ts';
-import { runJs, redact } from './coderun.ts';
+import { QTYPES, type QType, autoGrade, RESPONSES, codeAutoGraded, publicPrompt, revealAnswer, type GradeResult } from './qtypes.ts';
+import { mixSeed } from './expr.ts';
+import { speechStats } from './words.ts';
+import { runJs, runSql, redact } from './coderun.ts';
 import { studyDay, endOfStudyDay, limits, review, deriveRating, baselineMs, cardRetrievability, fsrsDecay, loadCard, Rating } from './srs.ts';
 import { Engine, sigmoid, type EngineBefore } from './engine.ts';
 import { getSetting } from './db.ts';
@@ -51,6 +53,9 @@ export const AttemptInput = z.object({
   events: z.array(z.object({ t: z.number(), kind: z.string(), data: z.unknown().optional() })).max(500).optional(),
 });
 export type AttemptInput = z.infer<typeof AttemptInput>;
+
+/** Numbers for a question that changes every run: fixed within a session (reloading shows the same ones), new in the next. */
+const runSeed = (sessionId: number, questionId: number) => mixSeed(sessionId, questionId);
 
 const SELF_RATING_SCORE = { 1: 0, 2: 0.6, 3: 0.9, 4: 1 } as const;
 
@@ -277,7 +282,8 @@ export class Study {
       .prepare('INSERT INTO sessions(mode, config, queue, started_at, practice_set_id) VALUES(?, ?, ?, ?, ?)')
       .run(c.mode, JSON.stringify(c), JSON.stringify(queue), now(), opts.practiceSetId ?? null);
     const qs = this.q.getMany(queue);
-    return { session_id: Number(info.lastInsertRowid), mode: c.mode, time_limit_s: c.time_limit_s ?? null, questions: qs.map((x) => this.q.toPublic(x)) };
+    const sid = Number(info.lastInsertRowid);
+    return { session_id: sid, mode: c.mode, time_limit_s: c.time_limit_s ?? null, questions: qs.map((x) => this.q.toPublic(x, runSeed(sid, x.id))) };
   }
 
   /** Remaining (unanswered) questions of an existing session, e.g. one an agent created. */
@@ -296,7 +302,7 @@ export class Study {
     const cfg = JSON.parse(s.config);
     return {
       session_id: id, mode: s.mode, answered: done.size, ended: !!s.ended_at, started_at: s.opened_at ?? s.started_at,
-      time_limit_s: cfg.time_limit_s ?? null, questions: qs.map((x) => this.q.toPublic(x)),
+      time_limit_s: cfg.time_limit_s ?? null, questions: qs.map((x) => this.q.toPublic(x, runSeed(id, x.id))),
     };
   }
 
@@ -315,13 +321,14 @@ export class Study {
       .get(id);
   }
 
-  hint(questionId: number, index: number): string | null {
+  /** `seed`: the one the question was shown with, so a hint uses the same numbers. */
+  hint(questionId: number, index: number, seed = 0): string | null {
     const q = this.q.get(questionId);
-    return q?.hints[index] ?? null;
+    const h = q?.hints[index];
+    return h === undefined ? null : q!.type === 'parametric' ? publicPrompt('parametric', h, q!.spec, seed) : h;
   }
 
-  /** Grade and record an attempt, update the schedule, and return the answer for feedback. */
-  /** Submit, running JavaScript tests first for auto-graded code questions. */
+  /** Submit, first running JavaScript tests or the SQL query for questions graded by running the answer. */
   async submitAsync(input: unknown) {
     const a = AttemptInput.parse(input);
     const q = this.q.get(a.question_id);
@@ -331,9 +338,16 @@ export class Study {
       const score = r.total ? r.passed / r.total : 0;
       return this.submit(a, { codeGrade: { score: +score.toFixed(3), correct: score === 1, detail: redact(r) } });
     }
+    if (q?.type === 'sql' && a.self_score === undefined && !a.unanswered) {
+      const r = await runSql(q.spec.setup_sql, String((a.response as any)?.sql ?? ''), q.spec.solution_sql, !!q.spec.order_matters);
+      if (r.setup_failed) throw new Error(`This question's own SQL does not run: ${r.error}`);
+      const score = r.verdict === 'right' ? 1 : r.verdict === 'wrong_order' ? 0.5 : 0;
+      return this.submit(a, { codeGrade: { score, correct: score === 1, detail: r } });
+    }
     return this.submit(a);
   }
 
+  /** Grade and record an attempt, update the schedule, and return the answer for feedback. */
   submit(input: unknown, opts: { codeGrade?: GradeResult } = {}) {
     const a = AttemptInput.parse(input);
     return tx(this.db, () => {
@@ -346,14 +360,16 @@ export class Study {
       let correct: boolean | null = null;
       let detail: unknown;
       let gradeStatus: 'auto' | 'self' | 'pending';
+      const seed = Number((resp.data as any)?.seed ?? 0);
+      const auto = a.unanswered || opts.codeGrade ? null : autoGrade(q.type, q.spec, resp.data, q.prompt);
       if (a.unanswered) {
         score = 0; correct = false; gradeStatus = 'auto';
       } else if (opts.codeGrade) {
         ({ score, correct, detail } = opts.codeGrade);
         gradeStatus = 'auto';
-      } else if (AUTO_GRADED.includes(q.type)) {
-        const g = autoGrade(q.type, q.spec, resp.data, q.prompt)!;
-        score = g.score; correct = g.correct; detail = g.detail; gradeStatus = 'auto';
+      } else if (auto) {
+        ({ score, correct, detail } = auto);
+        gradeStatus = 'auto';
       } else if (q.type === 'flashcard') {
         const r = (a.self_rating ?? 3) as 1 | 2 | 3 | 4;
         score = SELF_RATING_SCORE[r]; correct = r >= 3; gradeStatus = 'self';
@@ -410,8 +426,8 @@ export class Study {
         detail,
         rating,
         next_due: srs?.due ?? null,
-        answer: q.type === 'cloze' ? { blanks: clozeParts(q.prompt) } : q.spec,
-        explanation: q.explanation,
+        answer: revealAnswer(q.type, q.spec, q.prompt, seed),
+        explanation: q.explanation && q.type === 'parametric' ? publicPrompt(q.type, q.explanation, q.spec, seed) : q.explanation,
         source: q.source,
         citation: q.citation,
         predicted: +pPred.toFixed(3),
@@ -542,17 +558,20 @@ export class Study {
     const qs = new Map(this.q.getMany([...new Set(rows.map((r) => r.question_id))]).map((q) => [q.id, q]));
     return rows.map((r) => {
       const q = qs.get(r.question_id)!;
+      const resp = JSON.parse(r.response);
+      const spoken = q.type === 'speaking';
       return {
         attempt_id: r.id,
         question_id: q.id,
         prompt: q.prompt,
         type: q.type,
         language: q.type === 'code' ? q.spec.language : undefined,
-        model_answer: q.spec.model_answer ?? q.spec.reference_solution,
+        model_answer: q.spec.model_answer ?? q.spec.reference_solution ?? q.spec.text ?? q.spec.solution_sql,
         rubric: q.spec.rubric ?? null,
         explanation: q.explanation,
         tags: q.tags.map((t) => t.path),
-        response: JSON.parse(r.response).text ?? JSON.parse(r.response).code,
+        response: resp.text ?? resp.code ?? resp.transcript ?? resp.sql,
+        ...(spoken ? { task: q.spec.speak_mode, speech: speechStats(resp.transcript, resp.seconds), needs_self_grade: !resp.transcript.trim() } : {}),
         answered_at: r.answered_at,
         time_ms: r.time_ms,
       };

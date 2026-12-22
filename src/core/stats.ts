@@ -1,7 +1,7 @@
 import { type DB, now } from './db.ts';
 import { studyDay, endOfStudyDay, limits, cardRetrievability, fsrsDecay } from './srs.ts';
 import type { Tags } from './tags.ts';
-import { clozeParts } from './qtypes.ts';
+import { describeAnswer, publicPrompt } from './qtypes.ts';
 import { links, webOrigin } from './links.ts';
 
 export class Stats {
@@ -150,24 +150,14 @@ export class Stats {
     return rows.map((r) => {
       const spec = JSON.parse(r.spec);
       const resp = JSON.parse(r.response);
-      let given: unknown = resp, expected: unknown = spec;
-      if (r.type === 'mcq_single') { given = spec.options[resp.choice] ?? null; expected = spec.options[spec.correct]; }
-      else if (r.type === 'mcq_multi') { given = resp.choices.map((i: number) => spec.options[i]); expected = spec.correct.map((i: number) => spec.options[i]); }
-      else if (r.type === 'true_false') { given = resp.value; expected = spec.correct; }
-      else if (r.type === 'fill_blank') { given = resp.blanks; expected = spec.blanks.map((b: any) => b.accept); }
-      else if (r.type === 'numeric') { given = resp.value; expected = spec.answer; }
-      else if (r.type === 'short_answer') { given = resp.text; expected = spec.model_answer; }
-      else if (r.type === 'flashcard') { given = '(self-rated)'; expected = spec.back; }
-      else if (r.type === 'matching') {
-        const rights = [...spec.pairs.map((p: any) => p.right), ...(spec.distractors ?? [])];
-        given = spec.pairs.map((p: any, i: number) => `${p.left} → ${resp.map[i] == null ? '(none)' : rights[resp.map[i]]}`);
-        expected = spec.pairs.map((p: any) => `${p.left} → ${p.right}`);
-      } else if (r.type === 'ordering') { given = resp.order.map((i: number) => spec.items[i]); expected = spec.items; }
-      else if (r.type === 'cloze') { given = resp.blanks; expected = clozeParts(r.prompt).map((p) => p.accept); }
-      else if (r.type === 'code') { given = resp.code; expected = spec.reference_solution ?? `${spec.tests?.length ?? 0} tests`; }
-      else if (r.type === 'hotspot') { given = { x: resp.x, y: resp.y }; expected = spec.regions; }
+      let given: unknown = resp, expected: unknown = spec, prompt = r.prompt;
+      // An old answer may not fit a question that was edited since; show it raw then.
+      try {
+        ({ given, expected } = describeAnswer(r.type, spec, resp, r.prompt));
+        if (r.type === 'parametric') prompt = publicPrompt(r.type, r.prompt, spec, resp.seed);
+      } catch {}
       return {
-        attempt_id: r.attempt_id, question_id: r.question_id, type: r.type, tags: r.tags?.split(', ') ?? [], prompt: r.prompt,
+        attempt_id: r.attempt_id, question_id: r.question_id, type: r.type, tags: r.tags?.split(', ') ?? [], prompt,
         given, expected, score: r.score, confidence: r.confidence, time_ms: r.time_ms, feedback: r.feedback ?? undefined,
       };
     });
@@ -360,7 +350,7 @@ export class Stats {
   coverageGaps(limit = 20) {
     return this.db
       .prepare(
-        `SELECT t.path, COUNT(q.id) questions, COUNT(DISTINCT q.difficulty) difficulty_levels, COUNT(DISTINCT q.type) types,
+        `SELECT t.path, COUNT(q.id) questions, COUNT(DISTINCT q.difficulty) difficulty_levels, COUNT(DISTINCT q.type) types, GROUP_CONCAT(DISTINCT q.type) type_list,
            MIN(q.difficulty) min_difficulty, MAX(q.difficulty) max_difficulty
          FROM tags t LEFT JOIN question_tags qt ON qt.tag_id = t.id LEFT JOIN questions q ON q.id = qt.question_id AND q.status = 'active'
          WHERE t.merged_into_id IS NULL AND NOT EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = t.id AND c.merged_into_id IS NULL)

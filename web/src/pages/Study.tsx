@@ -7,7 +7,7 @@ import { Button, Chip, Kbd, Segmented, Field, Modal, toast, Card, SourceLine } f
 import { TagInput } from '../components/TagInput';
 import { startSession } from './Home';
 import Exam from './Exam';
-import { AnswerInput, answerKeys, emptyAnswer, hasAnswer, toResponse, numberBlanks, TEXT_TYPES, MULTILINE, type Answer, type SetAnswer } from '../components/answers';
+import { AnswerInput, answerKeys, emptyAnswer, hasAnswer, toResponse, displayPrompt, TEXT_TYPES, MULTILINE, type Answer, type SetAnswer } from '../components/answers';
 
 export default function StudyPage({ sessionId }: { sessionId?: number }) {
   return sessionId ? <Runner key={sessionId} sessionId={sessionId} /> : <Builder />;
@@ -309,7 +309,7 @@ function Question({
   }, [q]);
 
   const ready = hasAnswer(q, a);
-  const selfGradable = (q.type === 'short_answer' || (q.type === 'code' && !q.spec.auto)) && result?.grade_status === 'pending';
+  const selfGradable = result?.grade_status === 'pending';
 
   const submit = async (extra: { self_rating?: number } = {}) => {
     if (busy || result) return;
@@ -348,7 +348,7 @@ function Question({
 
   const hint = async () => {
     if (result || hints.length >= q.hints) return;
-    const r = await api.get<{ hint: string }>(`/questions/${q.id}/hint/${hints.length}`);
+    const r = await api.get<{ hint: string }>(`/questions/${q.id}/hint/${hints.length}${q.spec.seed === undefined ? '' : `?seed=${q.spec.seed}`}`);
     setHints((h) => [...h, r.hint]);
     tr.log('hint', hints.length);
   };
@@ -413,10 +413,10 @@ function Question({
           <span className="ml-auto">difficulty {q.difficulty}</span>
         </div>
 
-        <Md src={q.type === 'fill_blank' || q.type === 'cloze' ? numberBlanks(q.prompt) : q.prompt} className="text-[17px] leading-[1.65]" />
+        <Md src={displayPrompt(q)} className="text-[17px] leading-[1.65]" />
 
         <div className="mt-7">
-          <AnswerInput q={q} a={a} set={set} result={result} firstField={firstField} revealed={revealed} />
+          <AnswerInput q={q} a={a} set={set} result={result} firstField={firstField} revealed={revealed} onTimeUp={submit} />
         </div>
 
         {hints.length > 0 && (
@@ -450,7 +450,7 @@ function Question({
               <Button key={f.r} variant={f.r === 3 ? 'primary' : 'secondary'} onClick={() => submit({ self_rating: f.r })} kbd={String(f.r)}>{f.label}</Button>
             ))}
             {!result && q.type !== 'flashcard' && (
-              <Button variant="primary" onClick={() => submit()} disabled={!ready || busy} kbd={MULTILINE.has(q.type) ? 'Ctrl ↵' : '↵'}>{busy && q.type === 'code' ? 'Running…' : 'Check'}</Button>
+              <Button variant="primary" onClick={() => submit()} disabled={!ready || busy} kbd={MULTILINE.has(q.type) ? 'Ctrl ↵' : '↵'}>{busy && (q.type === 'code' || q.type === 'sql') ? 'Running…' : 'Check'}</Button>
             )}
             {result && q.type !== 'flashcard' && <Button variant="ghost" size="sm" onClick={() => onUndo(result.attempt_id)} kbd="z">Undo</Button>}
             {result && q.type !== 'flashcard' && <Button variant="primary" onClick={next} kbd="↵">{position + 1 === total ? 'Finish' : 'Next'}</Button>}
@@ -473,7 +473,7 @@ export function Feedback({ q, result, selfGraded, onSelfGrade, showDue = true }:
   const pending = result.grade_status === 'pending';
   const score = selfGraded ?? result.score;
   const verdict = pending && selfGraded === null ? null : (score ?? 0) >= 1 || result.correct ? 'Correct' : (score ?? 0) > 0 ? `Partly correct · ${pct(score)}` : 'Incorrect';
-  const reference = q.type === 'short_answer' ? result.answer.model_answer : q.type === 'code' && !q.spec.auto ? result.answer.reference_solution : null;
+  const reference = q.type === 'short_answer' ? result.answer.model_answer : q.type === 'code' && !q.spec.auto ? result.answer.reference_solution : q.type === 'speaking' ? result.answer.model_answer : null;
   return (
     <div className="mt-8 fade-in">
       {verdict && (
@@ -482,20 +482,20 @@ export function Feedback({ q, result, selfGraded, onSelfGrade, showDue = true }:
           {showDue && result.next_due && <span className="text-faint font-normal"> · next review in {fmtDue(result.next_due)}</span>}
         </div>
       )}
-      {reference && (
+      {(reference || pending) && (
         <Card className="mt-3 p-4">
-          <div className="text-[12px] text-faint mb-1.5">{q.type === 'code' ? 'Reference solution' : 'Model answer'}</div>
-          <Md src={q.type === 'code' ? '```' + q.spec.language + '\n' + reference + '\n```' : reference} />
+          {reference && <div className="text-[12px] text-faint mb-1.5">{q.type === 'code' ? 'Reference solution' : 'Model answer'}</div>}
+          {reference && <Md src={q.type === 'code' ? '```' + q.spec.language + '\n' + reference + '\n```' : reference} />}
           {result.answer.rubric?.length > 0 && (
             <ul className="mt-3 text-[13px] text-muted space-y-0.5">
               {result.answer.rubric.map((r: any, i: number) => <li key={i}>· {r.criterion} <span className="text-faint">({r.points})</span></li>)}
             </ul>
           )}
           {pending && onSelfGrade && (
-            <div className="mt-4 pt-4 border-t border-line">
+            <div className={reference || result.answer.rubric?.length ? 'mt-4 pt-4 border-t border-line' : ''}>
               {selfGraded === null ? (
                 <>
-                  <div className="text-[12.5px] text-muted mb-2">Grade yourself, or move on and leave it for your AI agent to grade.</div>
+                  <div className="text-[12.5px] text-muted mb-2">{q.type === 'speaking' ? 'Play your recording back and grade yourself.' : 'Grade yourself, or move on and leave it for your AI agent to grade.'}</div>
                   <div className="flex gap-1.5 flex-wrap">
                     {SELF.map((s, i) => <Button key={s.label} size="sm" onClick={() => onSelfGrade(s.score)} kbd={String(i + 1)}>{s.label}</Button>)}
                   </div>

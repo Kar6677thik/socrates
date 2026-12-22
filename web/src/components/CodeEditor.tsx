@@ -3,6 +3,7 @@ import { EditorView, basicSetup } from 'codemirror';
 import { EditorState, Compartment } from '@codemirror/state';
 import { keymap } from '@codemirror/view';
 import { indentWithTab } from '@codemirror/commands';
+import { closeCompletion } from '@codemirror/autocomplete';
 import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
 import { tags as t } from '@lezer/highlight';
 import { javascript } from '@codemirror/lang-javascript';
@@ -49,7 +50,8 @@ const theme = EditorView.theme({
   '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': { backgroundColor: 'var(--accent-soft) !important' },
   '.cm-cursor': { borderLeftColor: 'var(--text)' },
   '.cm-matchingBracket': { backgroundColor: 'var(--accent-soft)', outline: 'none' },
-  '.cm-tooltip': { backgroundColor: 'var(--elev)', border: '1px solid var(--line-strong)' },
+  '.cm-tooltip': { backgroundColor: 'var(--elev)', border: '1px solid var(--line-strong)', borderRadius: '8px', overflow: 'hidden' },
+  '.cm-tooltip-autocomplete ul li[aria-selected]': { backgroundColor: 'var(--accent-soft)', color: 'var(--text)' },
   '.cm-scroller': { minHeight: 'var(--cm-min, 180px)', maxHeight: '60vh' },
 });
 
@@ -88,7 +90,7 @@ export default function CodeEditor({ value, onChange, language, readOnly, minHei
     if (v && v.state.doc.toString() !== value) v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: value } });
   }, [value]);
 
-  useEffect(() => { view.current?.dispatch({ effects: ro.current.reconfigure(EditorState.readOnly.of(!!readOnly)) }); }, [readOnly]);
+  useEffect(() => { if (readOnly && view.current) closeCompletion(view.current); view.current?.dispatch({ effects: ro.current.reconfigure(EditorState.readOnly.of(!!readOnly)) }); }, [readOnly]);
 
   return <div ref={host} style={{ ['--cm-min' as any]: `${minHeight}px` }} />;
 }

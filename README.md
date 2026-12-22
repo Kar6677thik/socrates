@@ -9,7 +9,7 @@ Requires Node 22.18+ (Node 24 recommended). No native modules, no build step for
 ```bash
 npm install
 npm start          # builds the UI on first run, serves everything at http://localhost:4321
-npm run seed       # optional: 18 sample questions, at least one of every type
+npm run seed       # optional: 32 sample questions, at least one of every type
 ```
 
 Development (hot reload UI on :5173, API on :4321):
@@ -58,11 +58,11 @@ Settings → *Connect an AI agent* shows the exact commands with your paths and 
 | Group | Tools |
 |---|---|
 | Tags | `get_tag_tree`, `resolve_tags`, `create_tags`, `add_tag_alias`, `merge_tags`, `move_tag` |
-| Questions | `add_questions` (bulk, `dry_run`, `client_ref`), `check_duplicates`, `update_question`, `set_question_status`, `search_questions`, `get_questions`, `upload_image` |
+| Questions | `add_questions` (bulk, `dry_run`, `client_ref`), `check_duplicates`, `update_question`, `set_question_status`, `search_questions`, `get_questions`, `upload_image`, `get_question_types` (how to write each type), `test_question` (answer a draft or saved question; saves nothing) |
 | Grading | `list_pending_grades`, `submit_grades` |
 | Performance | `get_performance_summary`, `get_weak_areas` (calibrated mastery), `get_recommendations`, `get_study_tasks`, `get_recent_mistakes`, `get_coverage_gaps` |
 | Sessions | `create_quiz`, `create_practice_sets`, `list_practice_sets`, `update_practice_set`, `delete_practice_set` |
-| Prompts | `generate_from_source`, `generate_targeted_questions`, `grade_pending` |
+| Prompts | `generate_from_source`, `generate_targeted_questions`, `strengthen_questions`, `grade_pending` |
 
 ### Tagging rules (enforced by the server)
 
@@ -75,9 +75,23 @@ Settings → *Connect an AI agent* shows the exact commands with your paths and 
 
 ## Question types
 
-Multiple choice (single and multiple answer), true/false, fill in the blank, cloze (`{{c1::answer}}`), numeric (tolerance, units), matching (with distractors), ordering (partial credit by pairwise order), written answer and essay (rubric, graded by you or your agent), code, image hotspot, and flashcards. Prompts take markdown, LaTeX, code blocks and images; paste or drop an image into the editor to upload it.
+| Group | Types |
+|---|---|
+| Choose | multiple choice (one or several answers), true/false |
+| Recall | fill in the blank, cloze (`{{c1::answer}}`), recall a list, fill in the table, label the image, image hotspot, flashcard |
+| Maths | numeric (tolerance, units), **changing numbers** (new values every run, so you learn the method), any valid answer (checked against conditions), speed drill |
+| Arrange | matching, sort into groups, ordering, spot the error (and fix it) |
+| Code | write a function, **SQL query** (run, compared by its rows), predict the output, arrange the code |
+| Listen & speak | dictation, speaking (read aloud, repeat, retell, answer) |
+| Explain | written answer and essay (rubric, graded by you or your agent), multi-part (one passage, chart, spoken text or briefly shown screen with several questions) |
+
+The editor's *Try it* tab answers a draft without saving anything. Prompts take markdown, LaTeX, code blocks and images; paste or drop an image into the editor to upload it.
 
 **Code:** JavaScript questions with tests are graded automatically. Your code runs in a separate Node process with the permission model on (no file access, child processes or workers), an empty environment, a memory cap and a time limit; hidden tests only report pass or fail. Node before v25 doesn't block network access from that process, so a deployment should block egress (the provided manifests do). Other languages are graded against a reference solution by you or your agent.
+
+**SQL:** queries run on SQLite in a separate process, on a throwaway in-memory database built from the question. Reading files, attaching databases and changing data are blocked, and long or huge queries are stopped.
+
+**Speaking and listening:** your browser reads text aloud with the device's voices. Recordings stay in the tab and are never uploaded or stored. Turning speech into text is off until you tick it; most browsers use their maker's online speech service for that unless they can do it on the device. Without it, play yourself back and grade yourself.
 
 **Images** are stored in `data/media/` under their content hash. PNG, JPEG, GIF, WebP and AVIF only: SVG is refused because it can carry scripts. When the agent passes a URL, the server only downloads public https addresses, never private or local ones.
 
@@ -95,7 +109,7 @@ Multiple choice (single and multiple answer), true/false, fill in the blank, clo
 
 ## Keyboard
 
-Press `?` anywhere. `Ctrl+K` opens the command palette: pages, actions, study sessions, practice by tag, and question search. The essentials: `Enter` on Home starts your review; in a session `1–9` pick, `Enter` checks/next, `q w e r` confidence, `h` hint, `x` flag, `s` skip, `z` undo, `o` open in library, `Esc` end. Matching: digits assign, ↑/↓ change row. Ordering: ↑/↓ pick, Alt+↑/↓ move. Code: Ctrl+' runs tests, Ctrl+Enter submits. Exam: ←/→ move between questions, `m` marks, Ctrl+Enter submits. `g` then a letter jumps between pages. `\` toggles light/dark.
+Press `?` anywhere. `Ctrl+K` opens the command palette: pages, actions, study sessions, practice by tag, and question search. The essentials: `Enter` on Home starts your review; in a session `1–9` pick, `Enter` checks/next, `q w e r` confidence, `h` hint, `x` flag, `s` skip, `z` undo, `o` open in library, `Esc` end. Matching: digits assign, ↑/↓ change row. Ordering: ↑/↓ pick, Alt+↑/↓ move. Groups: digits assign. Arranging code: digits add a line, ←/→ indent, Alt+↑/↓ move. Code and SQL: Ctrl+' runs, Ctrl+Enter submits. Exam: ←/→ move between questions, `m` marks, Ctrl+Enter submits. `g` then a letter jumps between pages. `\` toggles light/dark.
 
 ## Tests
 

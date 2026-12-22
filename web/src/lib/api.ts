@@ -43,7 +43,8 @@ export const invalidate = (...prefixes: string[]) =>
 
 // ---------- Shared types (mirrors the server) ----------
 
-export type QType = 'mcq_single' | 'mcq_multi' | 'true_false' | 'fill_blank' | 'cloze' | 'numeric' | 'matching' | 'ordering' | 'short_answer' | 'code' | 'hotspot' | 'flashcard';
+export type QType = 'mcq_single' | 'mcq_multi' | 'true_false' | 'fill_blank' | 'cloze' | 'numeric' | 'matching' | 'ordering' | 'short_answer' | 'code' | 'hotspot' | 'flashcard'
+  | 'parametric' | 'multi_part' | 'categorize' | 'spot_error' | 'table' | 'list_recall' | 'image_label' | 'constraint' | 'output' | 'parsons' | 'sql' | 'dictation' | 'speaking' | 'drill';
 
 export const TYPE_LABELS: Record<QType, string> = {
   mcq_single: 'Multiple choice',
@@ -58,6 +59,20 @@ export const TYPE_LABELS: Record<QType, string> = {
   cloze: 'Cloze',
   code: 'Code',
   hotspot: 'Image hotspot',
+  parametric: 'Changing numbers',
+  multi_part: 'Multi-part',
+  categorize: 'Sort into groups',
+  spot_error: 'Spot the error',
+  table: 'Fill in the table',
+  list_recall: 'Recall a list',
+  image_label: 'Label the image',
+  constraint: 'Any valid answer',
+  output: 'Predict the output',
+  parsons: 'Arrange the code',
+  sql: 'SQL query',
+  dictation: 'Dictation',
+  speaking: 'Speaking',
+  drill: 'Speed drill',
 };
 export const TYPES = Object.keys(TYPE_LABELS) as QType[];
 
@@ -137,6 +152,8 @@ export interface SubmitResult {
   citation?: string | null;
   predicted?: number;
   leech?: boolean;
+  /** Set by the editor: show the answer key without judging an answer. */
+  key?: boolean;
 }
 
 export interface Recommendation {

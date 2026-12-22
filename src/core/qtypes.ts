@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { EXTRA, isExtra, PART_TYPES, type ExtraType } from './qtypes-extra.ts';
 
 /**
  * Question types. Each type defines:
@@ -6,11 +7,12 @@ import { z } from 'zod';
  *  - publicSpec: what the UI may see before answering
  *  - answerKey: text used for duplicate detection
  *  - grade: auto grading (null = needs self or agent grading)
+ * The first twelve live here; the rest are in qtypes-extra.ts, one object each, and are dispatched to from here.
  */
 
 const md = z.string().min(1);
 
-export const SPECS = {
+const CORE_SPECS = {
   mcq_single: z.object({
     options: z.array(md).min(2).max(10).describe('Answer options (markdown). Shuffled when shown.'),
     correct: z.number().int().min(0).describe('0-based index of the correct option'),
@@ -84,9 +86,10 @@ export const SPECS = {
   }),
 } as const;
 
-export type QType = keyof typeof SPECS;
+export type QType = keyof typeof CORE_SPECS | ExtraType;
+export const SPECS = { ...CORE_SPECS, ...Object.fromEntries(Object.entries(EXTRA).map(([k, d]) => [k, d.spec])) } as Record<QType, z.ZodObject<any>>;
 export const QTYPES = Object.keys(SPECS) as QType[];
-export const AUTO_GRADED: QType[] = ['mcq_single', 'mcq_multi', 'true_false', 'fill_blank', 'numeric', 'matching', 'ordering', 'cloze', 'hotspot'];
+export { PART_TYPES, isExtra };
 
 /** Code questions are auto-graded only when they are JavaScript with tests. */
 export const codeAutoGraded = (spec: any) => /^(js|javascript)$/i.test(spec.language) && (spec.tests?.length ?? 0) > 0;
@@ -129,12 +132,27 @@ export const TYPE_LABELS: Record<QType, string> = {
   cloze: 'Cloze',
   code: 'Code',
   hotspot: 'Image hotspot',
+  parametric: 'Changing numbers',
+  multi_part: 'Multi-part',
+  categorize: 'Sort into groups',
+  spot_error: 'Spot the error',
+  table: 'Fill in the table',
+  list_recall: 'Recall a list',
+  image_label: 'Label the image',
+  constraint: 'Any valid answer',
+  output: 'Predict the output',
+  parsons: 'Arrange the code',
+  sql: 'SQL query',
+  dictation: 'Dictation',
+  speaking: 'Speaking',
+  drill: 'Speed drill',
 };
 
 export const BLANK_RE = /\{\{\s*blank\s*\}\}/g;
 
 /** Cross-field checks zod alone can't express. Returns an error message or null. */
 export function checkSpec(type: QType, prompt: string, spec: any): string | null {
+  if (isExtra(type)) return EXTRA[type].check?.(prompt, spec) ?? null;
   switch (type) {
     case 'mcq_single':
       if (spec.correct >= spec.options.length) return `correct=${spec.correct} is out of range for ${spec.options.length} options`;
@@ -180,8 +198,21 @@ export function checkSpec(type: QType, prompt: string, spec: any): string | null
   }
 }
 
-/** Fields safe to show before answering. */
-export function publicSpec(type: QType, spec: any) {
+/** The prompt as shown before answering: cloze answers become blanks, changing numbers are filled in. */
+export function publicPrompt(type: QType, prompt: string, spec: any, seed = 0): string {
+  if (type === 'cloze') return clozePublicPrompt(prompt);
+  return isExtra(type) ? EXTRA[type].prompt?.(prompt, spec, seed) ?? prompt : prompt;
+}
+
+/** What to reveal after answering. */
+export function revealAnswer(type: QType, spec: any, prompt: string, seed = 0): any {
+  if (type === 'cloze') return { blanks: clozeParts(prompt) };
+  return isExtra(type) ? EXTRA[type].reveal?.(spec, seed, prompt) ?? spec : spec;
+}
+
+/** Fields safe to show before answering. `seed` picks the numbers of types that change every run. */
+export function publicSpec(type: QType, spec: any, seed = 0, prompt = ''): any {
+  if (isExtra(type)) return EXTRA[type].view(spec, seed);
   switch (type) {
     case 'mcq_single':
     case 'mcq_multi':
@@ -200,7 +231,7 @@ export function publicSpec(type: QType, spec: any) {
     case 'ordering':
       return { items: spec.items }; // UI shuffles; response is a permutation of these indices
     case 'cloze':
-      return {}; // blanks counted from the rewritten prompt
+      return { blanks: clozeParts(prompt).length };
     case 'code':
       return {
         language: spec.language, starter: spec.starter ?? '', function_name: spec.function_name ?? 'solution',
@@ -216,6 +247,7 @@ export function publicSpec(type: QType, spec: any) {
 
 /** Text form of the answer, for duplicate detection. */
 export function answerKey(type: QType, spec: any): string {
+  if (isExtra(type)) return EXTRA[type].answerText(spec);
   switch (type) {
     case 'mcq_single': return [...spec.options].sort().join(' | ') + ' => ' + spec.options[spec.correct];
     case 'mcq_multi': return [...spec.options].sort().join(' | ') + ' => ' + spec.correct.map((i: number) => spec.options[i]).sort().join(',');
@@ -234,6 +266,7 @@ export function answerKey(type: QType, spec: any): string {
 
 /** Text indexed for search and similarity (prompt + options/answer). */
 export function searchBody(type: QType, spec: any): string {
+  if (isExtra(type)) return EXTRA[type].body?.(spec) ?? '';
   switch (type) {
     case 'mcq_single':
     case 'mcq_multi': return spec.options.join(' ');
@@ -260,7 +293,7 @@ const norm = (s: string, cs: boolean) => {
   return cs ? t : t.toLowerCase();
 };
 
-function parseNumber(raw: unknown): number | null {
+export function parseNumber(raw: unknown): number | null {
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
   if (typeof raw !== 'string') return null;
   let s = raw.trim().replace(/[\s,_]/g, '').replace(/[−–]/g, '-').replace(/×10\^/i, 'e').replace(/\*10\^/i, 'e');
@@ -273,6 +306,7 @@ function parseNumber(raw: unknown): number | null {
 
 /** Auto-grade a response. Returns null for types that need self or agent grading. */
 export function autoGrade(type: QType, spec: any, response: any, prompt = ''): GradeResult | null {
+  if (isExtra(type)) return EXTRA[type].grade?.(spec, response, prompt) ?? null;
   switch (type) {
     case 'cloze': {
       const parts = clozeParts(prompt);
@@ -346,8 +380,32 @@ export function autoGrade(type: QType, spec: any, response: any, prompt = ''): G
   }
 }
 
+/** What was answered and what was right, in words, for reviewing mistakes. */
+export function describeAnswer(type: QType, spec: any, resp: any, prompt: string): { given: unknown; expected: unknown } {
+  if (isExtra(type)) return EXTRA[type].describe(spec, resp, prompt);
+  switch (type) {
+    case 'mcq_single': return { given: spec.options[resp.choice] ?? null, expected: spec.options[spec.correct] };
+    case 'mcq_multi': return { given: (resp.choices ?? []).map((i: number) => spec.options[i]), expected: spec.correct.map((i: number) => spec.options[i]) };
+    case 'true_false': return { given: resp.value ?? null, expected: spec.correct };
+    case 'fill_blank': return { given: resp.blanks ?? [], expected: spec.blanks.map((b: any) => b.accept) };
+    case 'cloze': return { given: resp.blanks ?? [], expected: clozeParts(prompt).map((p) => p.accept) };
+    case 'numeric': return { given: resp.value ?? null, expected: spec.answer };
+    case 'short_answer': return { given: resp.text, expected: spec.model_answer };
+    case 'flashcard': return { given: '(self-rated)', expected: spec.back };
+    case 'matching': {
+      const rights = [...spec.pairs.map((p: any) => p.right), ...(spec.distractors ?? [])];
+      return { given: spec.pairs.map((p: any, i: number) => `${p.left} → ${resp.map?.[i] == null ? '(none)' : rights[resp.map[i]]}`), expected: spec.pairs.map((p: any) => `${p.left} → ${p.right}`) };
+    }
+    case 'ordering': return { given: (resp.order ?? []).map((i: number) => spec.items[i]), expected: spec.items };
+    case 'code': return { given: resp.code, expected: spec.reference_solution ?? `${spec.tests?.length ?? 0} tests` };
+    case 'hotspot': return { given: { x: resp.x, y: resp.y }, expected: spec.regions };
+    default: return { given: resp, expected: spec };
+  }
+}
+
 /** Response schema per type (validated on submit). */
 export const RESPONSES: Record<QType, z.ZodType> = {
+  ...(Object.fromEntries(Object.entries(EXTRA).map(([k, d]) => [k, d.response])) as unknown as Record<ExtraType, z.ZodType>),
   mcq_single: z.object({ choice: z.number().int().nullable() }),
   mcq_multi: z.object({ choices: z.array(z.number().int()) }),
   true_false: z.object({ value: z.boolean().nullable() }),
