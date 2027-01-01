@@ -1,7 +1,8 @@
-// HTTP surface. Two Hono apps:
+// HTTP surface. Up to three Hono apps:
 //   ui   UI + JSON API + owner login + health. Local: also /mcp with the local bearer token.
 //   mcp  (only with OAuth configured) /mcp with Orbit Identity tokens, its discovery documents and health.
 //        Nothing else: a misrouted public request can never reach the UI or the API.
+//   share (only with SOCRATES_SHARE_PORT) shared tests for people without a login; see share.ts.
 import { Hono, type Context } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { bodyLimit } from 'hono/body-limit';
@@ -24,11 +25,12 @@ import { saveImage, fetchImage, decodeBase64, mimeFor, mediaDir } from '../core/
 import { optimize, applyWeights } from '../core/optimize.ts';
 import { upload, preview as importPreview, commit as importCommit, exportJson, FORMATS, type ImportFormat } from '../core/importer.ts';
 import type { Config } from './config.ts';
+import { shareServer } from './share.ts';
 import { SESSION_COOKIE, type Owner } from './owner.ts';
 import { challenge, resourceMetadata, type TokenCheck } from './oauth.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DIST = process.env.SOCRATES_UI_DIR ?? join(ROOT, 'web', 'dist');
+export const DIST = process.env.SOCRATES_UI_DIR ?? join(ROOT, 'web', 'dist');
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -38,7 +40,7 @@ export interface Deps {
 }
 
 /** The TCP peer. @hono/node-server passes the Node request as env.incoming; tests pass env.remoteAddress. */
-function peer(c: Context): string {
+export function peer(c: Context): string {
   const env = c.env as { incoming?: { socket?: { remoteAddress?: string } }; remoteAddress?: string } | undefined;
   return (env?.incoming?.socket?.remoteAddress ?? env?.remoteAddress ?? '').replace(/^::ffff:/, '');
 }
@@ -85,12 +87,12 @@ export function rateLimiter(burst: number, perMinute: number, now: () => number 
 }
 
 /** HTTPS as seen by the client: X-Forwarded-Proto counts only from a trusted proxy. */
-function viaHttps(c: Context, trusted: (ip: string) => boolean): boolean {
+export function viaHttps(c: Context, trusted: (ip: string) => boolean): boolean {
   if (!trusted(peer(c))) return false;
   return (c.req.header('x-forwarded-proto') ?? '').split(',')[0].trim().toLowerCase() === 'https';
 }
 
-const hostAllowed = (host: string | undefined, allowed: string[]) =>
+export const hostAllowed = (host: string | undefined, allowed: string[]) =>
   !!host && (LOCAL_HOST.test(host) || allowed.some((h) => h.toLowerCase() === host.toLowerCase()));
 
 function safeEqual(a: string, b: string): boolean {
@@ -98,13 +100,13 @@ function safeEqual(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-function securityHeaders(c: Context) {
+export function securityHeaders(c: Context) {
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('Referrer-Policy', 'no-referrer');
   c.header('X-Frame-Options', 'DENY');
 }
 
-function health(r: Hono, app: App) {
+export function health(r: Hono, app: App) {
   r.get('/health/live', (c) => c.json({ status: 'Healthy' }));
   r.get('/health/ready', (c) => {
     try {
@@ -126,8 +128,12 @@ async function handleMcp(app: App, req: Request, scopes?: ReadonlySet<string>, v
   return transport.handleRequest(req);
 }
 
-export function createServers(app: App, cfg: Config, deps: Deps): { ui: Hono; mcp: Hono | null } {
-  return { ui: uiServer(app, cfg, deps), mcp: cfg.oauth && deps.verifyToken ? mcpServer(app, cfg, deps.verifyToken) : null };
+export function createServers(app: App, cfg: Config, deps: Deps): { ui: Hono; mcp: Hono | null; share: Hono | null } {
+  return {
+    ui: uiServer(app, cfg, deps),
+    mcp: cfg.oauth && deps.verifyToken ? mcpServer(app, cfg, deps.verifyToken) : null,
+    share: cfg.shareOrigin ? shareServer(app, cfg) : null,
+  };
 }
 
 // ======================================================================================= UI listener
@@ -351,6 +357,15 @@ function uiServer(app: App, cfg: Config, deps: Deps): Hono {
   api.patch('/practice-sets/:id', async (c) => c.json(app.practice.update(num(c.req.param('id')), await c.req.json())));
   api.delete('/practice-sets/:id', (c) => c.json(app.practice.delete(num(c.req.param('id')))));
   api.post('/practice-sets/:id/start', (c) => c.json(app.practice.start(num(c.req.param('id')))));
+  // ---- Shared tests: what the owner sees. People taking them use the share listener.
+  api.get('/shared-tests', (c) => c.json({ enabled: !!cfg.shareOrigin, items: app.shares.list() }));
+  api.post('/shared-tests', async (c) => c.json(app.shares.create(await c.req.json())));
+  api.post('/shared-tests/preview', async (c) => c.json(app.shares.preview(await c.req.json())));
+  api.get('/shared-tests/:id', (c) => c.json(app.shares.results(num(c.req.param('id')))));
+  api.patch('/shared-tests/:id', async (c) => c.json(app.shares.update(num(c.req.param('id')), await c.req.json())));
+  api.delete('/shared-tests/:id', (c) => c.json(app.shares.delete(num(c.req.param('id')))));
+  api.get('/shared-tests/:id/runs/:run', (c) => c.json(app.shares.runReview(num(c.req.param('id')), num(c.req.param('run')))));
+  api.delete('/shared-tests/:id/runs/:run', (c) => c.json(app.shares.deleteRun(num(c.req.param('id')), num(c.req.param('run')))));
   api.get('/presets', (c) => c.json(app.presets()));
   api.put('/presets', async (c) => c.json(app.savePresets(await c.req.json())));
   api.get('/grades/pending', (c) => c.json(app.study.pendingGrades(100)));

@@ -10,6 +10,13 @@ export function webOrigin(): string {
   return o.replace(/\/+$/, '');
 }
 
+/** Where shared tests are served: the one address people without a login can open. Null when sharing is not set up. */
+export function shareOrigin(): string | null {
+  const { SOCRATES_SHARE_ORIGIN: o, SOCRATES_SHARE_PORT: port, SOCRATES_PUBLIC_ORIGIN: deployed } = process.env;
+  if (o) return o.replace(/\/+$/, '');
+  return port && !deployed ? `http://localhost:${port}` : null;
+}
+
 const id = (n: unknown) => (Number.isInteger(n) && (n as number) > 0 ? (n as number) : null);
 
 export const links = {
@@ -20,6 +27,9 @@ export const links = {
   practiceSet: (pid: unknown) => (id(pid) ? `${webOrigin()}/practice#set-${pid}` : undefined),
   /** Starts a fresh session from the saved set every time it is opened. */
   startPracticeSet: (pid: unknown) => (id(pid) ? `${webOrigin()}/practice/${pid}/start` : undefined),
+  /** The link given to other people. Undefined when sharing is not set up. */
+  sharedTest: (token: string) => (shareOrigin() ? `${shareOrigin()}/t/${token}` : undefined),
+  sharedTestsPage: () => `${webOrigin()}/shared`,
   /** One tap starts this session; the page reads the parameters and starts it. Tags are ids, not paths. */
   start(cfg: { mode?: Mode; tagIds?: number[]; limit?: number }): string {
     const p = new URLSearchParams({ mode: cfg.mode ?? 'adaptive' });

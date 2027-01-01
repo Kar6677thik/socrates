@@ -6,6 +6,7 @@ import { Study } from './study.ts';
 import { Stats } from './stats.ts';
 import { Rewards } from './rewards.ts';
 import { PracticeSets } from './practice.ts';
+import { Shares } from './share.ts';
 import { loadHistory, countReviews, currentWeights, validWeights, DEFAULT_WEIGHTS, MIN_REVIEWS } from './optimize.ts';
 
 export type Undo =
@@ -13,7 +14,8 @@ export type Undo =
   | { kind: 'restore_version'; id: number; version: number }
   | { kind: 'delete_tags'; ids: number[] }
   | { kind: 'set_status'; items: { id: number; status: string }[] }
-  | { kind: 'delete_practice_sets'; ids: number[] };
+  | { kind: 'delete_practice_sets'; ids: number[] }
+  | { kind: 'close_shared_tests'; ids: number[] };
 
 export interface Preset {
   name: string;
@@ -30,6 +32,7 @@ export class App {
   stats: Stats;
   rewards: Rewards;
   practice: PracticeSets;
+  shares: Shares;
 
   constructor(path = DEFAULT_DB_PATH) {
     this.dbPath = path;
@@ -40,6 +43,7 @@ export class App {
     this.stats = new Stats(this.db, this.tags);
     this.rewards = new Rewards(this.db);
     this.practice = new PracticeSets(this.db, this.tags, this.study);
+    this.shares = new Shares(this.db, this.questions, this.study, this.practice);
     try { backupIfDue(this.db, path); } catch { /* another process may hold the file; next run will retry */ }
   }
 
@@ -88,6 +92,13 @@ export class App {
         const gone = u.ids.filter((id) => this.db.prepare('SELECT 1 FROM practice_sets WHERE id = ?').get(id));
         for (const id of gone) this.practice.delete(id);
         detail = { deleted: gone };
+        break;
+      }
+      // Closed rather than deleted: people may have taken it already, and their results stay.
+      case 'close_shared_tests': {
+        const open = u.ids.filter((id) => this.db.prepare('SELECT 1 FROM shared_tests WHERE id = ?').get(id));
+        for (const id of open) this.shares.update(id, { closed: true });
+        detail = { closed: open };
         break;
       }
     }

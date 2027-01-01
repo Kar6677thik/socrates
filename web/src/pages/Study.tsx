@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, Link } from 'wouter';
-import { api, useApi, invalidate, pct, fmtMs, fmtDue, tagLabel, useTagNames, TYPES, TYPE_LABELS, MODE_LABELS, type PublicQuestion, type SubmitResult, type QType, type Home, type Mode } from '../lib/api';
+import { api, useApi, invalidate, pct, fmtMs, tagLabel, useTagNames, TYPES, TYPE_LABELS, MODE_LABELS, type PublicQuestion, type SubmitResult, type QType, type Home, type Mode } from '../lib/api';
 import { Md, MdLine } from '../lib/md';
 import { useKeys } from '../lib/keys';
-import { Button, Chip, Kbd, Segmented, Field, Modal, toast, Card, SourceLine } from '../components/ui';
+import { Button, Chip, Kbd, Segmented, Field, Modal, toast, Card } from '../components/ui';
 import { TagInput } from '../components/TagInput';
 import { startSession } from './Home';
 import Exam from './Exam';
+import { Feedback, SELF, clock } from '../components/Feedback';
 import { AnswerInput, answerKeys, emptyAnswer, hasAnswer, toResponse, displayPrompt, TEXT_TYPES, MULTILINE, type Answer, type SetAnswer } from '../components/answers';
 
 export default function StudyPage({ sessionId }: { sessionId?: number }) {
@@ -141,12 +142,6 @@ const CONF = [
   { v: 3, label: 'Likely', key: 'e' },
   { v: 4, label: 'Sure', key: 'r' },
 ];
-const SELF = [
-  { score: 0, label: 'Wrong' },
-  { score: 0.5, label: 'Partly' },
-  { score: 0.8, label: 'Mostly' },
-  { score: 1, label: 'Fully' },
-];
 const FLASH = [
   { r: 1, label: 'Again' },
   { r: 2, label: 'Hard' },
@@ -168,13 +163,6 @@ export interface SessionData {
   started_at: number;
   time_limit_s: number | null;
 }
-
-/** "4:05" style countdown text. */
-export const clock = (ms: number) => {
-  const s = Math.max(0, Math.ceil(ms / 1000));
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
-  return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
-};
 
 function Runner({ sessionId }: { sessionId: number }) {
   const { data, error } = useApi<SessionData>(`/sessions/${sessionId}`);
@@ -496,56 +484,6 @@ function Question({
 }
 
 /** Verdict, model answer / reference solution with self-grading, and explanation. */
-export function Feedback({ q, result, selfGraded, onSelfGrade, showDue = true }: { q: PublicQuestion; result: SubmitResult; selfGraded: number | null; onSelfGrade?: (s: number) => void; showDue?: boolean }) {
-  const pending = result.grade_status === 'pending';
-  const score = selfGraded ?? result.score;
-  const verdict = pending && selfGraded === null ? null : (score ?? 0) >= 1 || result.correct ? 'Correct' : (score ?? 0) > 0 ? `Partly correct · ${pct(score)}` : 'Incorrect';
-  const reference = q.type === 'short_answer' ? result.answer.model_answer : q.type === 'code' && !q.spec.auto ? result.answer.reference_solution : q.type === 'speaking' ? result.answer.model_answer : null;
-  return (
-    <div className="mt-8 fade-in">
-      {verdict && (
-        <div className={`text-[13px] font-medium ${verdict === 'Correct' ? 'text-good' : 'text-bad'}`}>
-          {verdict}
-          {showDue && result.next_due && <span className="text-faint font-normal"> · next review in {fmtDue(result.next_due)}</span>}
-        </div>
-      )}
-      {(reference || pending) && (
-        <Card className="mt-3 p-4">
-          {reference && <div className="text-[12px] text-faint mb-1.5">{q.type === 'code' ? 'Reference solution' : 'Model answer'}</div>}
-          {reference && <Md src={q.type === 'code' ? '```' + q.spec.language + '\n' + reference + '\n```' : reference} />}
-          {result.answer.rubric?.length > 0 && (
-            <ul className="mt-3 text-[13px] text-muted space-y-0.5">
-              {result.answer.rubric.map((r: any, i: number) => <li key={i}>· {r.criterion} <span className="text-faint">({r.points})</span></li>)}
-            </ul>
-          )}
-          {pending && onSelfGrade && (
-            <div className={reference || result.answer.rubric?.length ? 'mt-4 pt-4 border-t border-line' : ''}>
-              {selfGraded === null ? (
-                <>
-                  <div className="text-[12.5px] text-muted mb-2">{q.type === 'speaking' ? 'Play your recording back and grade yourself.' : 'Grade yourself, or move on and leave it for your AI agent to grade.'}</div>
-                  <div className="flex gap-1.5 flex-wrap">
-                    {SELF.map((s, i) => <Button key={s.label} size="sm" onClick={() => onSelfGrade(s.score)} kbd={String(i + 1)}>{s.label}</Button>)}
-                  </div>
-                </>
-              ) : (
-                <div className="text-[13px] text-muted">Self-graded: {pct(selfGraded)}</div>
-              )}
-            </div>
-          )}
-        </Card>
-      )}
-      {result.explanation && (
-        <div className="mt-4 text-[14px]">
-          <div className="text-[12px] text-faint mb-1">Explanation</div>
-          <Md src={result.explanation} className="text-muted" />
-        </div>
-      )}
-      <SourceLine source={result.source} citation={result.citation} className="mt-3" />
-    </div>
-  );
-}
-
-
 function FlagDialog({ open, onClose, onFlag }: { open: boolean; onClose: () => void; onFlag: (reason: string) => void }) {
   const [reason, setReason] = useState('');
   return (

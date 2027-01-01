@@ -221,7 +221,7 @@ function TableFill({ q, a, set, result, done, firstField }: P) {
   const key: string[] = result?.answer?.rows?.flat().flatMap((c: string) => { const m = c.match(/^\s*\{\{([\s\S]+)\}\}\s*$/); return m ? [m[1].split('|')[0].trim()] : []; }) ?? [];
   return (
     <div className="overflow-x-auto rounded-xl border border-line">
-      <table className="w-full text-[14px] border-collapse [&_.md]:[overflow-wrap:normal]">
+      <table className="w-full text-[14px] border-collapse [&_.md]:[overflow-wrap:normal]!">
         <thead><tr>{columns.map((c, i) => <th key={i} className="text-left font-medium text-muted text-[13px] px-3 py-2 border-b border-line bg-elev"><Md src={c} inline /></th>)}</tr></thead>
         <tbody>
           {rows.map((r, i) => (
@@ -290,7 +290,7 @@ function ImageLabel({ q, a, set, result, done }: P) {
             className={`absolute -translate-x-1/2 -translate-y-1/2 w-6 h-6 rounded-full border-2 border-[var(--panel)] text-[12px] font-semibold grid place-items-center text-accent-ink ${!done && a.cursor === i ? 'bg-accent ring-2 ring-accent/40' : 'bg-accent/80'}`}>{i + 1}</button>
         ))}
       </div>
-      <Matching q={q} a={shown} set={set} result={r} done={done} rights={shuffleFor(q.id, rights.length, 1)} />
+      <Matching q={q} a={shown} set={set} result={r} done={done} rights={q.spec.seen ?? shuffleFor(q.id, rights.length, 1)} />
     </div>
   );
 }

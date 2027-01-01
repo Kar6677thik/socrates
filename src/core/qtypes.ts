@@ -1,3 +1,4 @@
+import { createContext, runInContext } from 'node:vm';
 import { z } from 'zod';
 import { EXTRA, isExtra, PART_TYPES, type ExtraType } from './qtypes-extra.ts';
 
@@ -293,6 +294,13 @@ const norm = (s: string, cs: boolean) => {
   return cs ? t : t.toLowerCase();
 };
 
+/** Full match, given up after 100 ms: a careless pattern plus a hostile answer could otherwise run for hours. */
+const matcher = createContext(Object.create(null));
+function matches(pattern: string, flags: string, text: string): boolean {
+  const source = `new RegExp(${JSON.stringify(`^(?:${pattern})$`)}, ${JSON.stringify(flags)}).test(${JSON.stringify(text)})`;
+  try { return runInContext(source, matcher, { timeout: 100 }) === true; } catch { return false; }
+}
+
 export function parseNumber(raw: unknown): number | null {
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
   if (typeof raw !== 'string') return null;
@@ -362,8 +370,7 @@ export function autoGrade(type: QType, spec: any, response: any, prompt = ''): G
         if (b.accept.some((a: string) => norm(a, cs) === norm(g, cs))) return true;
         const n = parseNumber(g);
         if (n !== null && b.accept.some((a: string) => parseNumber(a) === n)) return true;
-        if (b.pattern) try { return new RegExp(`^(?:${b.pattern})$`, cs ? '' : 'i').test(g.trim()); } catch { return false; }
-        return false;
+        return !!b.pattern && matches(b.pattern, cs ? '' : 'i', g.trim());
       });
       const score = results.filter(Boolean).length / results.length;
       return { score: +score.toFixed(3), correct: score === 1, detail: { blanks: results, accept: spec.blanks.map((b: any) => b.accept[0]) } };

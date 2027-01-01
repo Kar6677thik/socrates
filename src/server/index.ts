@@ -13,7 +13,7 @@ const owner = cfg.credentialFile && cfg.totpFile ? Owner.fromFiles(cfg.credentia
 const verifyToken = cfg.oauth ? tokenVerifier(cfg.oauth) : null;
 
 const app = new App();
-const { ui, mcp } = createServers(app, cfg, { owner, verifyToken });
+const { ui, mcp, share } = createServers(app, cfg, { owner, verifyToken });
 
 const runBackup = () => {
   try {
@@ -54,6 +54,12 @@ const servers = [
 if (mcp && cfg.mcpPort) {
   servers.push(serve({ fetch: mcp.fetch, port: cfg.mcpPort, hostname: cfg.host }, () => {
     console.log(`MCP       ${cfg.oauth!.resource}  (Orbit Identity OAuth; listening on ${cfg.host}:${cfg.mcpPort})`);
+  }));
+}
+
+if (share && cfg.sharePort) {
+  servers.push(serve({ fetch: share.fetch, port: cfg.sharePort, hostname: cfg.host }, () => {
+    console.log(`Shared    ${cfg.shareOrigin}/t/…  (shared tests only; listening on ${cfg.host}:${cfg.sharePort})`);
   }));
 }
 

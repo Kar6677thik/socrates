@@ -55,9 +55,11 @@ export function shuffleFor(id: number, n: number, salt = 0): number[] {
 /** Display orders: MCQ options and matching rights (indices into the original arrays). */
 export function displayOrder(q: PublicQuestion) {
   const n = q.spec.options?.length ?? 0;
+  // Shared tests are shuffled by the server, which says what order the person saw.
+  const seen: number[] | undefined = q.spec.seen;
   return {
-    options: q.spec.shuffle === false ? [...Array(n).keys()] : shuffleFor(q.id, n),
-    rights: shuffleFor(q.id, q.spec.rights?.length ?? 0, 1),
+    options: seen ?? (q.spec.shuffle === false ? [...Array(n).keys()] : shuffleFor(q.id, n)),
+    rights: seen ?? shuffleFor(q.id, q.spec.rights?.length ?? 0, 1),
   };
 }
 
@@ -65,8 +67,8 @@ export function emptyAnswer(q: PublicQuestion): Answer {
   let order: number[] = [];
   if (q.type === 'ordering') {
     const n = q.spec.items.length;
-    order = shuffleFor(q.id, n, 2);
-    if (order.every((v, i) => v === i)) order = [...order.slice(1), order[0]]; // never start solved
+    order = q.spec.seen ?? shuffleFor(q.id, n, 2);
+    if (!q.spec.seen && order.every((v, i) => v === i)) order = [...order.slice(1), order[0]]; // never start solved (the server sees to it for shared tests)
   }
   return {
     choice: null, choices: [], tf: null, text: '', moved: false, cursor: 0, point: null, order,
@@ -146,6 +148,47 @@ export function toResponse(q: PublicQuestion, a: Answer): unknown {
     case 'sql': return { sql: a.code };
     case 'speaking': return { transcript: a.text, seconds: a.seconds };
     case 'drill': return { blanks: a.blanks, seed: q.spec.seed };
+  }
+}
+
+/** The reverse of toResponse: an answer given earlier, back in the inputs. Tolerates anything malformed. */
+export function fromResponse(q: PublicQuestion, r: any): Answer {
+  const a = emptyAnswer(q);
+  if (!r) return a;
+  const within = (n: number) => (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) < n;
+  const blanks = (given: unknown) => a.blanks.map((_, i) => String((Array.isArray(given) ? given[i] : undefined) ?? ''));
+  const map = (n: number) => a.map.map((_, i) => (within(n)(r.map?.[i]) ? r.map[i] : null));
+  switch (q.type) {
+    case 'mcq_single': return { ...a, choice: r.choice ?? null };
+    case 'mcq_multi': return { ...a, choices: r.choices ?? [] };
+    case 'true_false': return { ...a, tf: r.value ?? null };
+    case 'fill_blank':
+    case 'cloze':
+    case 'table': return { ...a, blanks: blanks(r.blanks) };
+    case 'constraint': return { ...a, blanks: blanks(r.values) };
+    case 'drill': return { ...a, blanks: blanks(r.blanks), started: Date.now() };
+    case 'numeric':
+    case 'parametric': return { ...a, text: String(r.value ?? '') };
+    case 'short_answer':
+    case 'output':
+    case 'dictation': return { ...a, text: String(r.text ?? '') };
+    case 'matching':
+    case 'image_label': return { ...a, map: map(q.spec.rights.length) };
+    case 'categorize': return { ...a, map: map(q.spec.categories.length) };
+    case 'ordering': {
+      const order = (r.order ?? []).filter(within(a.order.length));
+      return new Set(order).size === a.order.length ? { ...a, order, moved: true } : a;
+    }
+    case 'hotspot': return { ...a, point: r.x === null || r.y === null ? null : { x: r.x, y: r.y } };
+    case 'spot_error': return { ...a, picks: (r.picks ?? []).filter(within(q.spec.segments.length)), fixes: r.fixes ?? {}, none: !!r.none };
+    case 'list_recall': return { ...a, entries: r.entries ?? [] };
+    case 'parsons': return { ...a, placed: (r.order ?? []).map((i: number, k: number) => ({ i, indent: r.indents?.[k] ?? 0 })).filter((p: { i: number }) => within(q.spec.pool.length)(p.i)) };
+    // Something heard or memorised has been played once if any part was answered.
+    case 'multi_part': return { ...a, parts: a.parts.map((_, i) => fromResponse(partQuestion(q, i), r.parts?.[i])), plays: 1 };
+    case 'code': return { ...a, code: r.code ?? '' };
+    case 'sql': return { ...a, code: r.sql ?? '' };
+    case 'speaking': return { ...a, text: r.transcript ?? '', seconds: r.seconds ?? 0 };
+    default: return a;
   }
 }
 

@@ -19,7 +19,7 @@ export function Button({
       className={`inline-flex items-center justify-center rounded-lg border font-medium transition-colors duration-100 disabled:opacity-40 disabled:pointer-events-none select-none whitespace-nowrap ${v[variant]} ${s} ${className}`}
     >
       {children}
-      {kbd && <Kbd onAccent={variant === 'primary'}>{kbd}</Kbd>}
+      {kbd && <Kbd className="pointer-coarse:hidden" onAccent={variant === 'primary'}>{kbd}</Kbd>}
     </button>
   );
 }

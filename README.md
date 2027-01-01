@@ -62,6 +62,7 @@ Settings → *Connect an AI agent* shows the exact commands with your paths and 
 | Grading | `list_pending_grades`, `submit_grades` |
 | Performance | `get_performance_summary`, `get_weak_areas` (calibrated mastery), `get_recommendations`, `get_study_tasks`, `get_recent_mistakes`, `get_coverage_gaps` |
 | Sessions | `create_quiz`, `create_practice_sets`, `list_practice_sets`, `update_practice_set`, `delete_practice_set` |
+| Shared tests | `create_shared_test`, `list_shared_tests`, `get_shared_test_results`, `update_shared_test` |
 | Prompts | `generate_from_source`, `generate_targeted_questions`, `strengthen_questions`, `grade_pending` |
 
 ### Tagging rules (enforced by the server)
@@ -101,6 +102,7 @@ The editor's *Try it* tab answers a draft without saving anything. Prompts take 
 - **Schedule fitting:** Settings → *Schedule* fits the FSRS weights to your own reviews (needs 100 reviews spaced a day or more apart; 1,000+ is steadier). It shows prediction error on cards left out of the fit before you apply anything, and applying recomputes every card from its history. *Reset to defaults* undoes it.
 - **Calibration:** an Elo/IRT model updates your ability per tag (parents at half weight) and each question's difficulty after every graded answer. "Mastery" is the predicted chance of answering an average-difficulty question in that tag.
 - **Practice sets:** saved quiz definitions (mode, tags and/or fixed questions, size, time limit) listed by group on the *Practice sets* page; every start is a fresh run, so a mock test can be retaken as often as you like. Agents manage them with `create_practice_sets`, `list_practice_sets`, `update_practice_set` and `delete_practice_set`. A session's time limit runs from when it is first opened.
+- **Shared tests:** press *Share* on a practice set (or start from tags or question ids on the *Shared tests* page) to get a link anyone can open without an account: a mock test with a countdown, a question list, marking for review, and a score by topic at the end. You choose the time limit, tries per person, when the answers show and when the link ends, and see everyone's results and the most missed questions. Each test is a copy, so later edits don't change it, and other people's answers never touch your own mastery, schedule or rewards. The server keeps the time and the marks, and sends no answers before submitting. Code, SQL, written, spoken, dictation and flashcard questions are left out. Tries are counted by browser and name, so a determined person can get another one. Agents use `create_shared_test`, `list_shared_tests`, `get_shared_test_results` and `update_shared_test`. Links need a public address (`docs/DEPLOY.md`); to try it locally, start with `SOCRATES_SHARE_PORT=4322`.
 - **Modes:** *Spaced review* (due + new), *Adaptive* (past mistakes, due reviews, weak topics and hardly tested ones), *Weak areas* (mistakes and new questions in the weakest topics), *Practice* (like Adaptive, with more new ground and no daily limit on new questions), *Exam* (fair sample across topics, no feedback until you submit, mark questions for review, then a full review screen; blank answers score zero). Any mode can have a time limit. Save any setup as a preset.
 - **Picking questions** (`src/core/picker.ts`): each session start works out what you know from your answers. A right answer counts for less when it could be luck: few options, or you said you were guessing (how far to trust that is learned from your record). Skill is estimated per topic, leaning on the parent topic while answers are few, and old answers fade. Each question shows why it came up. In Spaced review, Adaptive and Weak areas, a missed question comes back once a few questions later; second tries update the schedule but not mastery or accuracy.
 - **Leeches:** a question forgotten 6 times (configurable) is flagged and leaves the queue until rewritten.
@@ -124,7 +126,7 @@ npm run typecheck
 ```
 src/core     database, tags, questions, graders, FSRS scheduling, study sessions, stats
 src/mcp      MCP tool definitions + stdio entry
-src/server   Hono API, MCP over HTTP, static UI
+src/server   Hono API, MCP over HTTP, shared-test listener, static UI
 web/         Vite + React UI
 tests/       node:test suites
 ```

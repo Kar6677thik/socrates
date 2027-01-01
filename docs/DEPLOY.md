@@ -6,14 +6,16 @@ Socrates runs in k3s on Megatron as a hand-reviewed namespace, set up the same w
 |---|---|---|---|
 | UI + API | `https://socrates.<tailnet>.ts.net` | your devices on the tailnet (`tailscale serve`, tailnet policy grant) | password + authenticator code |
 | MCP | `https://socrates-mcp.karthiksurkanti.in/mcp` | the internet, through the Cloudflare tunnel, **only** `/mcp` and `/.well-known/oauth-protected-resource[/mcp]` | Orbit Identity OAuth, owner only |
+| Shared tests | `https://tests.karthiksurkanti.in/t/<token>` | the internet, through the Cloudflare tunnel, **only** `/t/…`, `/assets/…`, `/icon.svg` and `/api/shared/…` | none: whoever has a test's link can take that test |
 
-The two are separate listeners in one process (`:8080` and `:8081`). The MCP listener answers 404 to everything except those paths, so even a wrong tunnel rule can't expose the UI.
+These are separate listeners in one process (`:8080`, `:8081` and `:8082`). The public ones answer 404 to everything except their own paths, so even a wrong tunnel rule can't expose the UI.
 
 ## Security model
 
 - **Pod:** Pod Security `restricted`, read-only root filesystem, no capabilities, non-root `1654`, no service-account token, default-deny NetworkPolicy, **no egress at all**. The embedding model is inside the image and Identity's public keys are a mounted ConfigMap, so the pod never needs the network.
 - **UI listener:** exact Host allow-list; HTTPS required, seen through `X-Forwarded-Proto` only from the node (`10.42.0.1`); owner session cookie (`__Host-`, HttpOnly, Secure, SameSite=Strict, 30 min idle, 12 h max, in memory so a restart signs you out); login throttled to 5 failures per 15 min, TOTP codes single-use. Writes need a JSON body (forces a CORS preflight), a matching `Origin` and no cross-site fetch metadata.
 - **MCP listener:** RFC 9068 access tokens (`typ: at+jwt`), ES256 only, exact issuer and audience, `exp` required, 60 s skew, owner `sub` only, no client-credentials tokens. Scopes: `socrates.read` for the read tools, `socrates.write` for every tool that changes something; tools outside the token's scopes are not even listed. Browser `Origin` must be `https://claude.ai` (or absent). 1 MiB body limit, 90 requests per minute.
+- **Shared-tests listener:** no login, and no cookie or token of the owner's means anything there. Every call names a test by its token (144 random bits) and can only reach that test's frozen copy. Right answers never leave the server before submitting, and anything whose order would give them away is scrambled per person. The server keeps the time and the marks. A run is opened by a key only that browser has (stored as a hash). Question types that would run a stranger's code or SQL are refused. Uploaded images are served only if the test uses them. 256 KiB body limit; limits per visitor (`CF-Connecting-IP`, believed only from the trusted proxy), per attempt and per test (500 attempts); strict CSP, `noindex`. Links expire (30 days unless changed) and can be closed or deleted at any time. Takers' names and answers are stored until the owner deletes them.
 - **Code runner:** submitted JavaScript runs in a separate Node process with the permission model on and nothing granted (no files, child processes or workers), an empty environment, a 64 MB heap and a 5 s kill. Node before v25 doesn't restrict network access through the permission model; the pod's empty egress policy covers that.
 
 ## What you need
@@ -118,6 +120,22 @@ Done in the Orbit Cloud thread, with your OK, in this order:
    then `cloudflared tunnel route dns main socrates-mcp.karthiksurkanti.in` and restart `cloudflared-main-slate-web.service`. Also add the `deploy/routes.json` entry and the uptime probe on the protected-resource URL.
 3. **Connect:** in Claude, Settings → Connectors → Add custom connector → `https://socrates-mcp.karthiksurkanti.in/mcp`. Sign in and consent on `auth.<tailnet>.ts.net` from a tailnet device. Check that the consent screen offers only `socrates.*`, and that revoking in Orbit → Identity cuts access.
 
+### Shared tests
+
+Optional. Without `SOCRATES_SHARE_PORT` and `SOCRATES_SHARE_ORIGIN` there is no public listener and the Share button says so. To turn it on, apply `deploy/socrates.yaml` (port, Service port, NetworkPolicy and the two variables), then add the tunnel route above the catch-all:
+
+```yaml
+- hostname: tests.karthiksurkanti.in
+  path: ^/(t/[\w-]+|assets/[\w.-]+|icon\.svg|api/shared/.+)$
+  service: http://10.43.0.105:8082
+- hostname: tests.karthiksurkanti.in
+  service: http_status:404
+```
+
+then `cloudflared tunnel route dns main tests.karthiksurkanti.in` and restart the tunnel service; add the `deploy/routes.json` entry too. Don't put a Cloudflare challenge or cache rule on `/api/shared/`.
+
+To switch sharing off completely, remove the two variables and restart: every link stops, nothing is deleted.
+
 ## 6. Backups
 
 The app writes a verified copy (`VACUUM INTO` + `PRAGMA integrity_check`) to `/data/backups` once a day, shortly after 00:00 UTC, keeps 14, and records the result in `backup-status.json`. Settings → Data → *Back up now* makes one on demand.
@@ -148,6 +166,8 @@ Test this once before relying on it. Steps are at the top of `deploy/restore.yam
 - No egress from the pod: `kubectl -n socrates exec deploy/socrates -- node -e "fetch('https://example.com').then(()=>console.log('OPEN'),()=>console.log('blocked'))"` prints `blocked`.
 - After step 5: `curl -s https://socrates-mcp.karthiksurkanti.in/.well-known/oauth-protected-resource` shows the metadata, `curl -si https://socrates-mcp.karthiksurkanti.in/mcp` returns 401 with `WWW-Authenticate`, and `https://socrates-mcp.karthiksurkanti.in/` returns 404.
 
+- Shared tests: `https://tests.karthiksurkanti.in/`, `/api/home`, `/mcp` and `/library` all return 404; a made-up `/t/aaaaaaaaaaaaaaaaaaaaaaaa` shows "This link does not work"; a real link opens on a phone that is off the tailnet.
+
 ## Updating
 
 Build, import and apply with the new digest (steps 1 and 3). `Recreate` stops the old pod before the new one opens the database; schema upgrades take a backup first.
@@ -174,6 +194,7 @@ Build, import and apply with the new digest (steps 1 and 3). `Recreate` stops th
 | `SOCRATES_CREDENTIAL_FILE`, `SOCRATES_TOTP_FILE` | Owner login files. |
 | `SOCRATES_MCP_PORT`, `SOCRATES_MCP_PUBLIC_ORIGIN`, `SOCRATES_MCP_ALLOWED_ORIGINS` | The OAuth MCP listener. |
 | `SOCRATES_OAUTH_ISSUER`, `SOCRATES_OAUTH_RESOURCE`, `SOCRATES_OAUTH_ALLOWED_SUBJECTS`, `SOCRATES_OAUTH_JWKS_FILE` | Token checks. `SOCRATES_OAUTH_ALLOWED_CLIENTS` optionally limits client ids. |
+| `SOCRATES_SHARE_PORT`, `SOCRATES_SHARE_ORIGIN` | The public listener for shared tests and the address its links use. Unset: sharing is off. Locally the port alone is enough (links use `http://localhost:<port>`). |
 | `SOCRATES_REWARDS_URL`, `SOCRATES_REWARDS_KEY_FILE` | Hey Ann's reward intake and Socrates' signing key (PKCS#8 P-256). Unset: rewards stay in the outbox. See `docs/REWARDS.md`. |
 | `SOCRATES_DATA`, `SOCRATES_MODELS`, `SOCRATES_MODELS_OFFLINE` | Data directory; model directory; `1` = never download the model. |
 | `SOCRATES_URL` | Origin for the openable links in MCP results and study tasks (defaults to `SOCRATES_PUBLIC_ORIGIN`). |
