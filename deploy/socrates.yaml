@@ -229,8 +229,8 @@ spec:
         - name: share
           persistentVolumeClaim: { claimName: socrates-share }
 ---
-# A fixed ClusterIP so tailscale serve and cloudflared can point at it. Taken: .100 Orbit, .101 Identity, .102 Sprawl,
-# .103 VictoriaMetrics, .104 DELPHI. Re-check before applying: kubectl get svc -A -o wide | grep '10.43.0.10'
+# A fixed ClusterIP so tailscale serve and cloudflared can point at it. .100 to .109 are all in use by Orbit's apps
+# (.105 is this one). Re-check before applying: kubectl get svc -A -o wide | grep '10.43.0.1'
 apiVersion: v1
 kind: Service
 metadata:
@@ -244,7 +244,7 @@ spec:
     - { name: ui, port: 8080, targetPort: ui }
     - { name: mcp, port: 8081, targetPort: mcp }
 ---
-# For cloudflared. Check that .107 is free before applying (.106 is Hey Ann).
+# For cloudflared. Re-check that the address is free before applying, as above.
 apiVersion: v1
 kind: Service
 metadata:
@@ -252,7 +252,7 @@ metadata:
   namespace: socrates
 spec:
   type: ClusterIP
-  clusterIP: 10.43.0.107
+  clusterIP: 10.43.0.110
   selector: { app: socrates-share }
   ports:
     - { name: share, port: 8082, targetPort: share }
