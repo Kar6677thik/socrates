@@ -25,7 +25,7 @@ import { saveImage, fetchImage, decodeBase64, mimeFor, mediaDir } from '../core/
 import { optimize, applyWeights } from '../core/optimize.ts';
 import { upload, preview as importPreview, commit as importCommit, exportJson, FORMATS, type ImportFormat } from '../core/importer.ts';
 import type { Config } from './config.ts';
-import { DIST, ROOT, health, hostAllowed, peer, rateLimiter, securityHeaders, viaHttps } from './common.ts';
+import { DIST, ROOT, health, hostAllowed, keepForever, peer, rateLimiter, securityHeaders, viaHttps } from './common.ts';
 import { SESSION_COOKIE, type Owner } from './owner.ts';
 import { challenge, resourceMetadata, type TokenCheck } from './oauth.ts';
 
@@ -416,7 +416,12 @@ function uiServer(app: App, cfg: Config, deps: Deps): Hono {
     const staticRoot = relative(process.cwd(), DIST).replace(/\\/g, '/') || '.';
     // Read per request (it's tiny) so a rebuild never leaves the server pointing at deleted assets.
     const index = () => readFileSync(join(DIST, 'index.html'), 'utf8');
-    root.use('/assets/*', serveStatic({ root: staticRoot, onFound: (_p, c) => { c.header('Cache-Control', 'public, max-age=31536000, immutable'); } }));
+    root.use('/assets/*', keepForever, serveStatic({ root: staticRoot }));
+    // An asset of an earlier version is gone. Never the page in its place: a browser would take it for the script.
+    root.all('/assets/*', (c) => c.text('Not found', 404));
+    // Everything else keeps its name between versions, so browsers must ask each time. Without this they guess from the
+    // file's age, and may show the page of an earlier version, which asks for assets that no longer exist.
+    root.use('/*', async (c, next) => { await next(); if (!c.res.headers.has('Cache-Control')) c.header('Cache-Control', 'no-cache'); });
     root.use('/*', serveStatic({ root: staticRoot }));
     root.get('*', (c) => c.html(index()));
   } else {
