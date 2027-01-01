@@ -293,7 +293,7 @@ test('Orbit Hub in-cluster (M2): pod-network peers trusted on the MCP listener o
   assert.throws(() => loadConfig({ ...noOauth, SOCRATES_MCP_TRUSTED_PROXY: '10.42.0.0/16' }), /only applies to the OAuth MCP listener/);
 });
 
-test('MCP limits: Hub bursts fit, budgets per owner + delegating party, anonymous traffic limited per address, no idle streams', async () => {
+test('MCP limits: Hub bursts fit, budgets per owner + delegating party, anonymous traffic limited per address, no idle streams', async (t) => {
   // The limiter itself: burst, then refill at the steady rate, with a Retry-After hint.
   let clock = 0;
   const lim = rateLimiter(3, 60, () => clock);
@@ -303,6 +303,9 @@ test('MCP limits: Hub bursts fit, budgets per owner + delegating party, anonymou
   clock += 1000;
   assert.equal(lim('k'), 0, 'one token back after a second at 60/min');
 
+  // The servers' limiters refill with time, so it stands still: a slow machine must not earn requests back meanwhile.
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
   const cfg = loadConfig({ ...deployedEnv, SOCRATES_MCP_TRUSTED_PROXY: '10.42.0.1,10.42.0.0/16' });
   const app = new App(':memory:');
   const s = createServers(app, cfg, { owner: Owner.fromFiles(credentialFile, totpFile), verifyToken: tokenVerifier(cfg.oauth!) });
