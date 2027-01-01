@@ -156,6 +156,12 @@ export class PracticeSets {
     return this.get(id);
   }
 
+  /** What a set draws from, as stored (tags by id). */
+  definition(id: number): StoredConfig & { id: number; name: string } {
+    const r = this.row(id);
+    return { ...(JSON.parse(r.config) as StoredConfig), id: r.id, name: r.name };
+  }
+
   delete(id: number) {
     this.row(id);
     tx(this.db, () => {

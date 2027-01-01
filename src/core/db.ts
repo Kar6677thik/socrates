@@ -208,6 +208,41 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN why TEXT;                  -- JSON {question_id: {kind, text}}
   ALTER TABLE attempts ADD COLUMN retry INTEGER NOT NULL DEFAULT 0;   -- 1 = asked again after a miss, minutes after seeing the answer
   `,
+  /* 6: shared tests, taken by other people from a link */ `
+  CREATE TABLE shared_tests (
+    id INTEGER PRIMARY KEY,
+    token TEXT NOT NULL UNIQUE,        -- the unguessable part of the link; kept readable so the link can be copied again
+    title TEXT NOT NULL,
+    intro TEXT,
+    practice_set_id INTEGER,           -- where the questions came from, if a set
+    items TEXT NOT NULL,               -- JSON: frozen copies of the questions, answers included
+    time_limit_s INTEGER,
+    answers TEXT NOT NULL DEFAULT 'after',   -- when takers see right answers: after | closed | never
+    attempts INTEGER NOT NULL DEFAULT 1,     -- per person; 0 = unlimited
+    shuffle INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL DEFAULT 'user',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    closed_at INTEGER
+  );
+  -- One person taking one shared test. Kept apart from attempts: other people's answers never touch the owner's
+  -- mastery, schedule, statistics or rewards.
+  CREATE TABLE shared_runs (
+    id INTEGER PRIMARY KEY,
+    test_id INTEGER NOT NULL REFERENCES shared_tests(id) ON DELETE CASCADE,
+    key_hash TEXT NOT NULL UNIQUE,     -- SHA-256 of the key the taker's browser holds
+    name TEXT NOT NULL,                -- as typed by the taker; untrusted
+    person_hash TEXT NOT NULL,         -- SHA-256 of a random id in the taker's browser, to count tries
+    started_at INTEGER NOT NULL,
+    deadline INTEGER NOT NULL,
+    submitted_at INTEGER,
+    seed INTEGER NOT NULL,             -- decides question order, option order and generated numbers
+    answers TEXT NOT NULL DEFAULT '{}',      -- JSON {question number: response}, in the scrambled terms the taker saw
+    score REAL,
+    results TEXT                       -- JSON [{score, answered}], in the test's own question order
+  );
+  CREATE INDEX shared_runs_test ON shared_runs(test_id);
+  `,
 ];
 
 export function openDb(path = DEFAULT_DB_PATH): DB {

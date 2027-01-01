@@ -171,7 +171,11 @@ export class Study {
 
   /** Questions a config would draw from (before limit), e.g. to show a practice set's size. */
   poolSize(input: unknown): number {
-    return this.pool(this.resolveTagIds(SessionConfig.parse(input))).length;
+    return this.poolIds(input).length;
+  }
+
+  poolIds(input: unknown): number[] {
+    return this.pool(this.resolveTagIds(SessionConfig.parse(input)));
   }
 
   /** Tag ids (stable across renames; a merged tag counts as the tag it was merged into) become tag paths. */

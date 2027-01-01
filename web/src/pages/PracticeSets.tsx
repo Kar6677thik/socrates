@@ -3,6 +3,8 @@ import { useLocation } from 'wouter';
 import { api, useApi, invalidate, ago, pct, tagLabel, useTagNames } from '../lib/api';
 import { Button, Card, Empty, Field, Modal, PageHeader, Segmented, toast } from '../components/ui';
 import { TagInput } from '../components/TagInput';
+import { ShareDialog } from '../components/ShareDialog';
+import { parseIds } from '../lib/ids';
 
 type Mode = 'practice' | 'exam' | 'adaptive' | 'weak' | 'srs';
 
@@ -41,19 +43,6 @@ export async function startPracticeSet(nav: (to: string, o?: { replace?: boolean
     toast(e.message, 'bad');
     return false;
   }
-}
-
-/** "2104-2133, 2140" -> [2104..2133, 2140] */
-function parseIds(text: string): number[] | null {
-  const out: number[] = [];
-  for (const part of text.split(/[\s,]+/).filter(Boolean)) {
-    const m = /^(\d+)(?:-(\d+))?$/.exec(part);
-    if (!m) return null;
-    const a = Number(m[1]), b = m[2] ? Number(m[2]) : a;
-    if (b < a || b - a > 500) return null;
-    for (let i = a; i <= b; i++) out.push(i);
-  }
-  return out;
 }
 
 function compactIds(ids: number[]): string {
@@ -140,7 +129,7 @@ function Editor({ draft, groups, onClose }: { draft: Draft; groups: string[]; on
   );
 }
 
-function SetCard({ p, first, last, onMove, onEdit }: { p: PracticeSet; first: boolean; last: boolean; onMove: (dir: -1 | 1) => void; onEdit: () => void }) {
+function SetCard({ p, first, last, onMove, onEdit, onShare }: { p: PracticeSet; first: boolean; last: boolean; onMove: (dir: -1 | 1) => void; onEdit: () => void; onShare: () => void }) {
   const [, nav] = useLocation();
   const names = useTagNames();
   const [starting, setStarting] = useState(false);
@@ -186,6 +175,7 @@ function SetCard({ p, first, last, onMove, onEdit }: { p: PracticeSet; first: bo
         <div className="flex items-center gap-0.5 text-[12px]">
           <button className="px-1.5 h-6 rounded text-faint hover:text-text hover:bg-hover disabled:opacity-30" disabled={first} onClick={() => onMove(-1)} aria-label="Move up" title="Move up">↑</button>
           <button className="px-1.5 h-6 rounded text-faint hover:text-text hover:bg-hover disabled:opacity-30" disabled={last} onClick={() => onMove(1)} aria-label="Move down" title="Move down">↓</button>
+          <button className="px-2 h-6 rounded text-faint hover:text-text hover:bg-hover" onClick={onShare} disabled={p.questions === 0} title="Give other people a link to take this as a test">Share</button>
           <button className="px-2 h-6 rounded text-faint hover:text-text hover:bg-hover" onClick={onEdit}>Edit</button>
           <button className="px-2 h-6 rounded text-faint hover:text-bad hover:bg-hover" onClick={del}>Delete</button>
         </div>
@@ -197,6 +187,7 @@ function SetCard({ p, first, last, onMove, onEdit }: { p: PracticeSet; first: bo
 export default function PracticeSets() {
   const { data } = useApi<{ items: PracticeSet[] }>('/practice-sets');
   const [editing, setEditing] = useState<Draft | null>(null);
+  const [sharing, setSharing] = useState<PracticeSet | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => {
     try { return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]')); } catch { return new Set(); }
   });
@@ -249,7 +240,7 @@ export default function PracticeSets() {
             {!collapsed.has(g) && (
               <div className="grid grid-cols-2 gap-3 max-md:grid-cols-1">
                 {list.map((p, i) => (
-                  <SetCard key={p.id} p={p} first={i === 0} last={i === list.length - 1} onMove={(dir) => move(list, i, dir)} onEdit={() => setEditing(toDraft(p))} />
+                  <SetCard key={p.id} p={p} first={i === 0} last={i === list.length - 1} onMove={(dir) => move(list, i, dir)} onEdit={() => setEditing(toDraft(p))} onShare={() => setSharing(p)} />
                 ))}
               </div>
             )}
@@ -257,6 +248,7 @@ export default function PracticeSets() {
         ))}
       </div>
       {editing && <Editor draft={editing} groups={groups.map(([g]) => g).filter(Boolean)} onClose={() => setEditing(null)} />}
+      {sharing && <ShareDialog set={sharing} onClose={() => setSharing(null)} />}
     </div>
   );
 }

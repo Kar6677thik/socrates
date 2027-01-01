@@ -2,6 +2,8 @@
 #   :8080 ui   UI + API + owner login. tailscale serve svc:socrates -> https://socrates.TAILNET_NAME.ts.net (tailnet only)
 #   :8081 mcp  /mcp (Orbit Identity OAuth) + /.well-known/oauth-protected-resource only. cloudflared ->
 #              https://socrates-mcp.karthiksurkanti.in (path-filtered to exactly those paths)
+#   :8082 share  shared tests for people without a login: /t/<token>, /assets, /api/shared/<token>. cloudflared ->
+#              https://tests.karthiksurkanti.in (path-filtered to exactly those paths)
 # Value to replace before applying:
 #   IMAGE_DIGEST    the digest deploy/import-image.sh printed
 #   TAILNET_NAME    the tailnet name, without .ts.net (kept out of this public repo)
@@ -74,6 +76,7 @@ spec:
           ports:
             - { name: ui, containerPort: 8080 }
             - { name: mcp, containerPort: 8081 }
+            - { name: share, containerPort: 8082 }
           env:
             - { name: HOST, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }
@@ -102,6 +105,9 @@ spec:
             # Orbit Identity's owner subject (an identifier, not a secret).
             - { name: SOCRATES_OAUTH_ALLOWED_SUBJECTS, value: "7356e980-f25e-4c82-84f1-b00c5f9783f0" }
             - { name: SOCRATES_OAUTH_JWKS_FILE, value: /run/socrates/jwks/jwks.json }
+            # Shared tests: a listener and host name of their own, no login, nothing else served. Remove both to turn sharing off.
+            - { name: SOCRATES_SHARE_PORT, value: "8082" }
+            - { name: SOCRATES_SHARE_ORIGIN, value: "https://tests.karthiksurkanti.in" }
             # Study rewards (Hub M4): signed events to Hey Ann's intake, by ClusterIP (no DNS). The key's public half
             # is in Hey Ann's ConfigMap; kid is its RFC 7638 thumbprint, computed at startup.
             - { name: SOCRATES_REWARDS_URL, value: "http://10.43.0.106:8082/internal/rewards" }
@@ -155,6 +161,7 @@ spec:
   ports:
     - { name: ui, port: 8080, targetPort: ui }
     - { name: mcp, port: 8081, targetPort: mcp }
+    - { name: share, port: 8082, targetPort: share }
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -184,6 +191,7 @@ spec:
       ports:
         - { protocol: TCP, port: 8080 }
         - { protocol: TCP, port: 8081 }
+        - { protocol: TCP, port: 8082 }
     # Orbit Hub (M2): the MCP listener only, from the Hub pod only (namespace and pod label together).
     - from:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: hub } }
