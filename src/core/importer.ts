@@ -211,14 +211,14 @@ export async function commit(app: { db: DB; tags: Tags; questions: Questions }, 
   const items: Item[] = p.items.map((it) => ({ ...fill(it), tags: it.tags.map((t) => resolved.get(t)).filter((x): x is string => !!x) }));
   const groups = new Map<string, number[]>();
   items.forEach((it, i) => {
-    const st = it.status === 'draft' ? 'draft' : 'active';
+    const st = it.status === 'draft' || it.status === 'shared' ? it.status : 'active';
     groups.set(st, [...(groups.get(st) ?? []), i]);
   });
   for (const [status, idx] of groups) {
     for (let k = 0; k < idx.length; k += 100) {
       const chunk = idx.slice(k, k + 100);
       if (k) await new Promise((r) => setImmediate(r)); // let the server answer other requests between chunks
-      const res = app.questions.add(chunk.map((i) => { const { status: _s, ...rest } = items[i]; return rest; }), { actor: 'user', status: status as 'active' | 'draft' });
+      const res = app.questions.add(chunk.map((i) => { const { status: _s, ...rest } = items[i]; return rest; }), { actor: 'user', status: status as 'active' | 'draft' | 'shared' });
       for (const r of res) {
         const i = chunk[r.index];
         if (r.status === 'created') tally.created++;
@@ -470,7 +470,7 @@ export function exportJson(db: DB) {
     ...(JSON.parse(q.hints ?? '[]').length ? { hints: JSON.parse(q.hints) } : {}),
     difficulty: q.difficulty, ...(q.source ? { citation: q.source } : {}), ...(q.source_ref ? { source: JSON.parse(q.source_ref) } : {}), ...(q.group_id ? { group_id: q.group_id } : {}),
     ...(q.client_ref ? { client_ref: q.client_ref } : {}),
-    status: q.status === 'draft' ? 'draft' : 'active',
+    status: q.status === 'draft' || q.status === 'shared' ? q.status : 'active',
     tags: qt.get(q.id) ?? [],
     created_at: q.created_at,
   }));

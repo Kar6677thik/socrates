@@ -5,6 +5,7 @@ import { SPECS, QTYPES, type QType, checkSpec, answerKey, searchBody, publicSpec
 import { runSql } from './coderun.ts';
 import { contentHash, textVector, cosine, ftsQuery, searchWords, normalizeText } from './text.ts';
 import { embed, embedText, toBlob, fromBlob, dot } from './embed.ts';
+import { NOT_SHAREABLE } from './share-run.ts';
 
 export const DUPLICATE_THRESHOLD = 0.92;
 export const NEAR_DUPLICATE_THRESHOLD = 0.85;
@@ -105,7 +106,8 @@ export interface Question {
   /** Structured cross-app source, see SourceRef. */
   source: SourceRef | null;
   group_id: string | null;
-  status: 'draft' | 'active' | 'suspended' | 'archived';
+  /** shared: only for shared tests. It never reaches the owner's own practice, counts, statistics or rewards. */
+  status: 'draft' | 'active' | 'suspended' | 'archived' | 'shared';
   flagged_reason: string | null;
   near_duplicate_of: number[] | null;
   version: number;
@@ -114,6 +116,12 @@ export interface Question {
   updated_at: number;
   tags: { id: number; path: string; name: string }[];
 }
+
+/**
+ * Questions kept for shared tests and the owner's own are compared only among themselves, so neither side can get the
+ * other's questions refused or flagged as duplicates.
+ */
+const sameSide = (shared = false, q = '') => (shared ? `${q}status = 'shared'` : `${q}status NOT IN ('archived', 'shared')`);
 
 export type AddResult =
   | { index: number; status: 'created' | 'would_create'; id?: number; near_duplicates?: SimilarHit[]; question_status?: string }
@@ -300,14 +308,14 @@ export class Questions {
   }
 
   /** Similar existing questions (FTS prefilter on rare words, then cosine over word/char features). */
-  similar(type: QType, prompt: string, spec: any, opts: { excludeId?: number; limit?: number } = {}): SimilarHit[] {
+  similar(type: QType, prompt: string, spec: any, opts: { excludeId?: number; limit?: number; shared?: boolean } = {}): SimilarHit[] {
     const text = `${prompt}\n${answerKey(type, spec)}`;
     const match = this.rareMatch(`${prompt} ${searchBody(type, spec)}`);
     if (!match) return [];
     const cands = this.db
       .prepare(
         `SELECT q.id, q.type, q.prompt, q.spec FROM questions_fts f JOIN questions q ON q.id = f.rowid
-         WHERE questions_fts MATCH ? AND q.status != 'archived' ORDER BY bm25(questions_fts) LIMIT 25`,
+         WHERE questions_fts MATCH ? AND ${sameSide(opts.shared, 'q.')} ORDER BY bm25(questions_fts) LIMIT 25`,
       )
       .all(match) as { id: number; type: QType; prompt: string; spec: string }[];
     const v = textVector(text);
@@ -323,22 +331,22 @@ export class Questions {
       .slice(0, opts.limit ?? 5);
   }
 
-  private vecCache: Map<number, { v: Float32Array; type: QType; spec: any; prompt: string }> | null = null;
+  private vecCache: Map<number, { v: Float32Array; type: QType; spec: any; prompt: string; shared: boolean }> | null = null;
 
   private vectors() {
     if (!this.vecCache) {
       this.vecCache = new Map();
-      const rows = this.db.prepare(`SELECT id, type, spec, prompt, embedding FROM questions WHERE embedding IS NOT NULL AND status != 'archived'`).all() as any[];
-      for (const r of rows) this.vecCache.set(r.id, { v: fromBlob(r.embedding), type: r.type, spec: JSON.parse(r.spec), prompt: r.prompt });
+      const rows = this.db.prepare(`SELECT id, type, spec, prompt, status, embedding FROM questions WHERE embedding IS NOT NULL AND status != 'archived'`).all() as any[];
+      for (const r of rows) this.vecCache.set(r.id, { v: fromBlob(r.embedding), type: r.type, spec: JSON.parse(r.spec), prompt: r.prompt, shared: r.status === 'shared' });
     }
     return this.vecCache;
   }
 
   /** Questions that mean the same thing (embedding similarity + agreeing answers). */
-  semanticSimilar(vec: Float32Array, type: QType, spec: any, opts: { excludeId?: number; limit?: number } = {}): SimilarHit[] {
+  semanticSimilar(vec: Float32Array, type: QType, spec: any, opts: { excludeId?: number; limit?: number; shared?: boolean } = {}): SimilarHit[] {
     const hits: SimilarHit[] = [];
     for (const [id, c] of this.vectors()) {
-      if (id === opts.excludeId) continue;
+      if (id === opts.excludeId || c.shared !== !!opts.shared) continue;
       const s = dot(vec, c.v);
       if (s < SEMANTIC_THRESHOLD) continue;
       if (s < SEMANTIC_ANY_ANSWER && !answersAgree(type, spec, c.type, c.spec)) continue;
@@ -404,10 +412,11 @@ export class Questions {
    * Bulk add. Each item succeeds or fails on its own. Never creates tags.
    * Order of checks: schema -> client_ref (idempotency) -> tags -> exact hash -> similarity.
    */
-  add(items: unknown[], opts: { actor?: string; dryRun?: boolean; status?: 'draft' | 'active'; vectors?: (Float32Array | null)[]; problems?: (string | null)[] } = {}): AddResult[] {
+  add(items: unknown[], opts: { actor?: string; dryRun?: boolean; status?: 'draft' | 'active' | 'shared'; vectors?: (Float32Array | null)[]; problems?: (string | null)[] } = {}): AddResult[] {
     if (items.length > MAX_BATCH) throw new Error(`At most ${MAX_BATCH} questions per call (got ${items.length}). Split the batch.`);
     const actor = opts.actor ?? 'user';
     const status = opts.status ?? (actor.startsWith('agent') && getSetting(this.db, 'agent_drafts', true) ? 'draft' : 'active');
+    const shared = status === 'shared';
     const batch: { type: QType; prompt: string; spec: any; hash: string; index: number; vec: Float32Array | null; tv: ReturnType<typeof textVector> }[] = [];
     const results: AddResult[] = [];
 
@@ -417,6 +426,7 @@ export class Questions {
         if (!v.ok) return results.push({ index, status: 'invalid', errors: v.errors });
         if (opts.problems?.[index]) return results.push({ index, status: 'invalid', errors: [opts.problems[index]!] });
         const { q, spec } = v;
+        if (shared && NOT_SHAREABLE[q.type]) return results.push({ index, status: 'invalid', errors: [`A ${q.type} question cannot be used in shared tests: ${NOT_SHAREABLE[q.type]}.`] });
 
         if (q.client_ref) {
           const ex = this.db.prepare('SELECT id FROM questions WHERE client_ref = ?').get(q.client_ref) as { id: number } | undefined;
@@ -431,13 +441,13 @@ export class Questions {
           });
 
         const hash = contentHash(q.type, q.prompt, answerKey(q.type, spec));
-        const exact = this.db.prepare(`SELECT id, prompt FROM questions WHERE content_hash = ? AND status != 'archived'`).get(hash) as
+        const exact = this.db.prepare(`SELECT id, prompt FROM questions WHERE content_hash = ? AND ${sameSide(shared)}`).get(hash) as
           | { id: number; prompt: string }
           | undefined;
         if (exact)
           return results.push({ index, status: 'duplicate', duplicate_of: [{ id: exact.id, similarity: 1, prompt: exact.prompt }], note: 'Identical question already exists.' });
 
-        const hits: SimilarHit[] = this.similar(q.type, q.prompt, spec).map((h) => ({ ...h, match: 'wording' }));
+        const hits: SimilarHit[] = this.similar(q.type, q.prompt, spec, { shared }).map((h) => ({ ...h, match: 'wording' }));
         const vec = opts.vectors?.[index] ?? null;
         // Also compare against earlier items of this batch.
         const v1 = textVector(`${q.prompt}\n${answerKey(q.type, spec)}`);
@@ -453,7 +463,7 @@ export class Questions {
           }
         }
         if (vec)
-          for (const h of this.semanticSimilar(vec, q.type, spec)) {
+          for (const h of this.semanticSimilar(vec, q.type, spec, { shared })) {
             // A meaning match outranks a weak (below-threshold) wording match on the same question.
             const k = hits.findIndex((x) => x.id === h.id);
             if (k < 0) hits.push(h);
@@ -488,7 +498,7 @@ export class Questions {
         const id = Number(info.lastInsertRowid);
         if (vec) {
           this.db.prepare('UPDATE questions SET embedding = ? WHERE id = ?').run(toBlob(vec), id);
-          this.vectors().set(id, { v: vec, type: q.type, spec, prompt: q.prompt });
+          this.vectors().set(id, { v: vec, type: q.type, spec, prompt: q.prompt, shared });
         }
         for (const tid of tagIds) this.db.prepare('INSERT INTO question_tags(question_id, tag_id) VALUES(?, ?)').run(id, tid);
         this.index(id, q.type, q.prompt, spec);
@@ -546,7 +556,7 @@ export class Questions {
       const answerChanged = q.type !== cur.type || JSON.stringify(spec) !== JSON.stringify(cur.spec);
       const kind = opts.editKind ?? (answerChanged ? 'major' : 'minor');
       const hash = contentHash(q.type, q.prompt, answerKey(q.type, spec));
-      const dup = this.db.prepare(`SELECT id FROM questions WHERE content_hash = ? AND id != ? AND status != 'archived'`).get(hash, id) as { id: number } | undefined;
+      const dup = this.db.prepare(`SELECT id FROM questions WHERE content_hash = ? AND id != ? AND ${sameSide(cur.status === 'shared')}`).get(hash, id) as { id: number } | undefined;
       if (dup) throw new Error(`This edit would make the question identical to question ${dup.id}.`);
       this.db
         .prepare(
@@ -579,6 +589,7 @@ export class Questions {
 
   setStatus(ids: number[], status: Question['status']) {
     return tx(this.db, () => {
+      if (status === 'shared') for (const q of this.getMany(ids)) if (NOT_SHAREABLE[q.type]) throw new Error(`Question ${q.id} (${q.type}) cannot be used in shared tests, so nothing was changed.`);
       const stmt = this.db.prepare('UPDATE questions SET status = ?, updated_at = ? WHERE id = ?');
       let n = 0;
       for (const id of ids) n += Number(stmt.run(status, now(), id).changes);
@@ -620,7 +631,7 @@ export class Questions {
     }
     if (f.type?.length) { where.push(`q.type IN (${f.type.map(() => '?').join(',')})`); args.push(...f.type); }
     if (f.status?.length) { where.push(`q.status IN (${f.status.map(() => '?').join(',')})`); args.push(...f.status); }
-    else where.push(`q.status != 'archived'`);
+    else where.push(`q.status NOT IN ('archived', 'shared')`);
     if (f.difficulty) { where.push('q.difficulty BETWEEN ? AND ?'); args.push(f.difficulty[0], f.difficulty[1]); }
     if (f.flagged) where.push('q.flagged_reason IS NOT NULL');
     if (f.created_by) { where.push('q.created_by LIKE ?'); args.push(f.created_by + '%'); }

@@ -7,16 +7,24 @@ import { dirname, join } from 'node:path';
 import { type DB, DEFAULT_DB_PATH, tx } from './db.ts';
 import type { QType } from './qtypes.ts';
 
-export interface Frozen { qid: number; type: QType; prompt: string; spec: any; explanation: string | null; topic: string; difficulty: number }
+export interface Frozen { qid: number; type: QType; prompt: string; spec: any; explanation: string | null; topic: string; difficulty: number; /** Variants of one question; kept for adaptive tests only. */ group?: string }
 export type AnswersWhen = 'after' | 'closed' | 'never';
 export interface TestRow {
   id: number; token: string; media_key: string; pass_hash: string | null; title: string; intro: string | null; practice_set_id: number | null; items: string; time_limit_s: number | null;
   answers: AnswersWhen; attempts: number; shuffle: number; created_by: string; created_at: number; expires_at: number | null; closed_at: number | null;
+  /** Null: everyone gets all the questions. Else the questions are a bank, and each run is asked this many, chosen as it goes. */
+  adaptive: number | null;
 }
 export interface RunRow {
   id: number; test_id: number; key_hash: string; name: string; person_hash: string; started_at: number; deadline: number;
   submitted_at: number | null; seed: number; answers: string; score: number | null; results: string | null;
+  /** Adaptive runs: JSON Step[], in the order asked. The last has no score while it waits for its answer. */
+  asked: string | null;
+  /** Adaptive runs, once finished: JSON Levels (share-adapt.ts). */
+  levels: string | null;
 }
+/** i: position in the test's questions. s: score. a: false for "I don't know". */
+export interface Step { i: number; s?: number; a?: boolean }
 
 /** Ordered migrations. Never edit an applied one; append a new entry. */
 const MIGRATIONS: string[] = [
@@ -61,6 +69,12 @@ const MIGRATIONS: string[] = [
     results TEXT                       -- JSON [{score, answered}], in the test's own question order
   );
   CREATE INDEX shared_runs_test ON shared_runs(test_id);
+  `,
+  /* 2: adaptive tests. Only adds, so the version before it still works on this file once user_version is set back to 1. */ `
+  ALTER TABLE shared_tests ADD COLUMN adaptive INTEGER;  -- questions per run, chosen from items as it goes; null = everyone gets all of them
+  ALTER TABLE shared_runs ADD COLUMN asked TEXT;         -- JSON [{i, s, a}]: what an adaptive run asked, in order
+  ALTER TABLE shared_runs ADD COLUMN levels TEXT;        -- JSON {level, score, topics}: what it showed
+  CREATE INDEX shared_runs_person ON shared_runs(test_id, person_hash);
   `,
 ];
 

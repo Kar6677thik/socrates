@@ -165,6 +165,8 @@ Test this once before relying on it. Steps are at the top of `deploy/restore.yam
 
 The shared tests are separate and the job leaves them alone. To bring them back, scale `socrates` and `socrates-share` to zero and, as root on the node, replace `share.db` in the `socrates-share` volume with a `share-<date>.db` copy (remove the old `-wal` and `-shm` files, and give it to `1654:1654`).
 
+An older image refuses a `share.db` that a newer one has migrated. The migration to version 2 (adaptive tests) only adds columns and an index, so to go back to an image from before it, scale both deployments to zero, run `PRAGMA user_version = 1;` on `share.db` and start the old image. Adaptive tests then look like ordinary ones to it, so close them first. Shared tests made before are not affected.
+
 ## 7. Checks after install
 
 - From your laptop: the UI without a session shows the sign-in screen; `curl https://socrates.<tailnet>.ts.net/api/home` returns 401.

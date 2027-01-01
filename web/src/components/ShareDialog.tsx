@@ -8,10 +8,12 @@ export interface SharedTest {
   id: number; title: string; intro: string | null; url: string | null; status: 'draft' | 'open' | 'closed' | 'expired'; questions: number; time_limit_s: number | null;
   attempts: number; answers: 'after' | 'closed' | 'never'; shuffle: boolean; practice_set_id: number | null; created_by: string; created_at: number; expires_at: number | null; closed_at: number | null;
   started: number; finished: number; average: number | null;
+  /** Each run is fitted to the person: `questions` of the `bank`. */
+  adaptive?: boolean; bank?: number;
 }
 /** The password exists in readable form only in this answer. */
 export interface Opened { test: SharedTest; password: string }
-interface Preview { questions: number; available: number; left_out: { type: QType; count: number }[]; not_found?: number[]; topics: Record<string, number> }
+interface Preview { bank?: number; levels?: number[]; questions: number; available: number; left_out: { type: QType; count: number }[]; not_found?: number[]; topics: Record<string, number> }
 
 export const NOT_SET_UP = 'Sharing needs a public address for shared tests, which this server does not have yet. See "Shared tests" in docs/DEPLOY.md.';
 
@@ -53,6 +55,7 @@ export function ShareDialog({ set, test, parseIds, onClose }: { set?: { id: numb
   const [tags, setTags] = useState<string[]>([]);
   const [ids, setIds] = useState('');
   const [count, setCount] = useState('');
+  const [adaptive, setAdaptive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [made, setMade] = useState<Opened | null>(null);
   const [preview, setPreview] = useState<Preview | string | null>(null);
@@ -61,7 +64,7 @@ export function ShareDialog({ set, test, parseIds, onClose }: { set?: { id: numb
 
   const chosen = (() => {
     const n = Number(count);
-    const extra = count.trim() && Number.isInteger(n) && n > 0 ? { limit: n } : {};
+    const extra = { ...(count.trim() && Number.isInteger(n) && n > 0 ? { limit: n } : {}), ...(adaptive ? { adaptive } : {}) };
     if (set) return { practice_set_id: set.id, ...extra };
     if (source === 'set') return setId ? { practice_set_id: Number(setId), ...extra } : null;
     if (source === 'tags') return tags.length ? { tags, ...extra } : null;
@@ -116,10 +119,17 @@ export function ShareDialog({ set, test, parseIds, onClose }: { set?: { id: numb
               {source === 'ids' && <input className="field h-8 font-mono" aria-label="Question ids" placeholder="2104-2133, 2140" value={ids} onChange={(e) => setIds(e.target.value)} />}
             </div>
           )}
+          {!test && (
+            <div>
+              <div className="text-[12.5px] font-medium text-muted mb-1.5">Questions are</div>
+              <Segmented value={adaptive ? 'adaptive' : 'same'} onChange={(v) => { setAdaptive(v === 'adaptive'); setTries(v === 'adaptive' ? '0' : '1'); }} options={[{ value: 'same', label: 'The same for everyone' }, { value: 'adaptive', label: 'Fitted to each person' }]} />
+              {adaptive && <div className="text-[12px] text-faint mt-1">Everyone starts with the easiest questions, one at a time, and they get harder as the person does well. Coming back to the same link carries on from there with new questions. The result is a level for each topic.</div>}
+            </div>
+          )}
           <Field label="Title" hint="Also the test name people type to get in."><input className="field h-8" value={title} maxLength={120} onChange={(e) => setTitle(e.target.value)} placeholder="Quant mock 1" /></Field>
           <Field label="Instructions"><textarea className="field" rows={2} maxLength={2000} value={intro} onChange={(e) => setIntro(e.target.value)} placeholder="Optional. Shown before the start." /></Field>
           <div className="grid grid-cols-2 gap-4 max-sm:grid-cols-1">
-            {!test && <Field label="Questions"><input className="field h-8" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} placeholder={set || source === 'set' ? 'As in the set' : 'All (up to 200)'} /></Field>}
+            {!test && <Field label={adaptive ? 'Questions per try' : 'Questions'}><input className="field h-8" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} placeholder={adaptive ? '30' : set || source === 'set' ? 'As in the set' : 'All (up to 200)'} /></Field>}
             <Field label="Time limit (minutes)"><input className="field h-8" inputMode="decimal" value={minutes} onChange={(e) => setMinutes(e.target.value)} placeholder="None" /></Field>
           </div>
           <div className="grid grid-cols-2 gap-4 max-sm:grid-cols-1">
@@ -135,7 +145,12 @@ export function ShareDialog({ set, test, parseIds, onClose }: { set?: { id: numb
             <div className="text-[12.5px] min-h-5" aria-live="polite">
               {typeof preview === 'string' ? <span className="text-bad">{preview}</span> : preview && (
                 <>
-                  <span className="text-muted">{preview.questions} question{preview.questions === 1 ? '' : 's'}{preview.available > preview.questions ? ` of ${preview.available}, spread over ${Object.keys(preview.topics).length} topic${Object.keys(preview.topics).length === 1 ? '' : 's'}` : ''}. Everyone gets the same ones, in a different order.</span>
+                  {preview.bank ? (
+                    <>
+                      <span className="text-muted">{preview.questions} question{preview.questions === 1 ? '' : 's'} per try, chosen from {preview.bank} over {Object.keys(preview.topics).length} topic{Object.keys(preview.topics).length === 1 ? '' : 's'}. By difficulty, 1 to 5: {preview.levels!.join(', ')}.</span>
+                      {preview.levels!.some((n) => !n) && <span className="block text-warn">Some difficulties have no questions, so the test can only adapt within the others.</span>}
+                    </>
+                  ) : <span className="text-muted">{preview.questions} question{preview.questions === 1 ? '' : 's'}{preview.available > preview.questions ? ` of ${preview.available}, spread over ${Object.keys(preview.topics).length} topic${Object.keys(preview.topics).length === 1 ? '' : 's'}` : ''}. Everyone gets the same ones, in a different order.</span>}
                   {leftOut.length > 0 && <span className="block text-warn">Left out, because strangers' answers to them cannot be marked safely or fairly: {leftOut.map((x) => `${x.count} ${x.type === 'sql' ? 'SQL query' : TYPE_LABELS[x.type].toLowerCase()}`).join(', ')}.</span>}
                   {!!preview.not_found?.length && <span className="block text-bad">Not found or not active: {preview.not_found.slice(0, 10).join(', ')}</span>}
                 </>

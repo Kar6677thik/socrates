@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearch } from 'wouter';
-import { useApi, tagLabel, useTagNames, TYPES, TYPE_LABELS, api, invalidate, ago, type Question, type QType, type TagNode } from '../lib/api';
+import { useApi, tagLabel, useTagNames, TYPES, TYPE_LABELS, STATUS_LABELS, api, invalidate, ago, type Question, type QType, type TagNode } from '../lib/api';
 import { MdLine } from '../lib/md';
 import { useKeys } from '../lib/keys';
 import { Button, Chip, Badge, Empty, PageHeader, useDebounced, toast, Kbd } from '../components/ui';
 import { TagInput } from '../components/TagInput';
 
-const STATUSES = ['active', 'draft', 'suspended', 'archived'] as const;
+const STATUSES = ['active', 'draft', 'suspended', 'archived', 'shared'] as const;
 
 export default function Library() {
   const [, nav] = useLocation();
@@ -60,8 +60,8 @@ export default function Library() {
   });
 
   const bulk = async (st: string) => {
-    await api.post('/questions/status', { ids: [...selected], status: st });
-    toast(`${selected.size} question${selected.size === 1 ? '' : 's'} set to ${st}`);
+    try { await api.post('/questions/status', { ids: [...selected], status: st }); } catch (e: any) { return toast(e.message, 'bad'); }
+    toast(`${selected.size} question${selected.size === 1 ? '' : 's'} set to ${STATUS_LABELS[st]}`);
     setSelected(new Set());
     invalidate('/questions', '/home', '/tags');
   };
@@ -88,7 +88,7 @@ export default function Library() {
         <div className="flex flex-wrap gap-1.5 items-center">
           {TYPES.map((t) => <Chip key={t} active={types.includes(t)} onClick={() => setTypes(toggle(types, t))}>{TYPE_LABELS[t]}</Chip>)}
           <span className="w-px h-5 bg-line mx-1" />
-          {STATUSES.map((s) => <Chip key={s} active={status.includes(s)} onClick={() => setStatus(toggle(status, s))}>{s}</Chip>)}
+          {STATUSES.map((s) => <Chip key={s} active={status.includes(s)} onClick={() => setStatus(toggle(status, s))}>{STATUS_LABELS[s]}</Chip>)}
           <Chip active={flagged} onClick={() => setFlagged(!flagged)}>flagged</Chip>
         </div>
         <TagInput value={tags} onChange={setTags} placeholder="Filter by tag" allowCreate={false} />
@@ -99,6 +99,7 @@ export default function Library() {
           <span className="text-muted">{selected.size} selected</span>
           <Button size="sm" onClick={() => bulk('active')}>Activate</Button>
           <Button size="sm" onClick={() => bulk('suspended')}>Suspend</Button>
+          <Button size="sm" title="Keep for shared tests only, out of your own practice" onClick={() => bulk('shared')}>Sharing only</Button>
           <Button size="sm" variant="danger" onClick={() => bulk('archived')}>Archive</Button>
           <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>Clear</Button>
         </div>
@@ -130,7 +131,7 @@ export default function Library() {
                 </div>
                 {it.flagged_reason && <Badge tone="warn">flagged</Badge>}
                 {it.near_duplicate_of && <Badge tone="warn">near duplicate</Badge>}
-                {it.status !== 'active' && <Badge>{it.status}</Badge>}
+                {it.status !== 'active' && <Badge>{STATUS_LABELS[it.status]}</Badge>}
                 <span className="text-[12px] text-faint w-28 text-right shrink-0">{TYPE_LABELS[it.type]}</span>
                 <span className="text-[12px] text-faint w-16 text-right shrink-0">{ago(it.updated_at)}</span>
               </Link>
