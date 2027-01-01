@@ -59,7 +59,7 @@ function TagPanel({ tag, tags, names, onDone }: { tag: TagNode; tags: TagNode[];
     <Card className="p-5 h-fit sticky top-4 space-y-5">
       <div>
         <div className="font-medium">{tagLabel(tag.path, names)}</div>
-        <div className="text-[12.5px] text-faint mt-0.5">{tag.questions} direct · {tag.subtree_questions} including subtags{tag.attempts ? ` · ${tag.attempts} answers · ${pct(tag.accuracy)}` : ''}</div>
+        <div className="text-[12.5px] text-faint mt-0.5">{tag.questions} direct · {tag.subtree_questions} including subtags{tag.sharing_only ? ` · ${tag.sharing_only} for sharing only` : ''}{tag.attempts ? ` · ${tag.attempts} answers · ${pct(tag.accuracy)}` : ''}</div>
         <Link href={`/library?tag=${encodeURIComponent(tag.path)}`} className="text-accent text-[12.5px]">View questions →</Link>
       </div>
       <Field label="Name">
@@ -92,7 +92,7 @@ function TagPanel({ tag, tags, names, onDone }: { tag: TagNode; tags: TagNode[];
           <Button size="sm" variant="danger" disabled={!target} onClick={() => run(async () => { await api.post('/tags/merge', { source_id: tag.id, target_id: Number(target) }); onDone(); }, 'Merged')}>Merge</Button>
         </div>
       </Field>
-      {tag.subtree_questions === 0 && (
+      {tag.subtree_questions === 0 && !tag.sharing_only && (
         <Button size="sm" variant="ghost" onClick={() => run(async () => { await api.del(`/tags/${tag.id}`); onDone(); }, 'Deleted')}>Delete unused tag</Button>
       )}
     </Card>

@@ -6,10 +6,11 @@
 // on. Every run therefore gets its own server-side scramble, and answers are translated back before grading.
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { type DB, now, tx } from './db.ts';
-import type { Frozen, RunRow, TestRow } from './share-db.ts';
+import type { Frozen, RunRow, Step, TestRow } from './share-db.ts';
 import { RESPONSES, autoGrade, publicPrompt, publicSpec, revealAnswer, QTYPES, type GradeResult, type QType } from './qtypes.ts';
 import { mixSeed, rng } from './expr.ts';
 import { Busy, checkAccess } from './share-access.ts';
+import { type History, type Item, type Levels, levelName, levels, next } from './share-adapt.ts';
 
 /**
  * Left out of shared tests. code and sql would run strangers' programs on the server; short_answer, flashcard and
@@ -25,7 +26,7 @@ export const NOT_SHAREABLE: Partial<Record<QType, string>> = {
 };
 export const SHAREABLE_TYPES = QTYPES.filter((t) => !NOT_SHAREABLE[t]);
 
-export const SHARE_LIMITS = { questions: 200, runs: 500, name: 40, text: 5000, graceMs: 15_000, untimedMs: 7 * 864e5 } as const;
+export const SHARE_LIMITS = { questions: 200, bank: 1000, runs: 500, adaptiveRuns: 3000, name: 40, text: 5000, graceMs: 15_000, untimedMs: 7 * 864e5 } as const;
 export interface ItemScore { score: number; answered: boolean }
 
 /** An error the taker should read. */
@@ -98,6 +99,21 @@ export function unscramble(type: QType, r: any, s: Scramble): any {
   }
 }
 
+/** Expected score of someone who picks at random. */
+export function guessScore(type: QType, spec: any): number {
+  if (type === 'true_false') return 0.5;
+  if (type === 'mcq_single') return 1 / spec.options.length;
+  if (type === 'mcq_multi') {
+    // Right ones minus wrong ones, over every way to pick as many as there are right ones (that number is shown).
+    const n = spec.options.length, k = spec.correct.length;
+    const ways = (a: number, b: number) => { let w = b < 0 || b > a ? 0 : 1; for (let i = 1; i <= b; i++) w = (w * (a - b + i)) / i; return w; };
+    let sum = 0;
+    for (let right = 0; right <= k; right++) sum += ways(k, right) * ways(n - k, k - right) * Math.max(0, (2 * right - k) / k);
+    return sum / ways(n, k);
+  }
+  return type === 'matching' || type === 'ordering' || type === 'categorize' || type === 'image_label' || type === 'spot_error' ? 0.15 : 0.02;
+}
+
 /** Everything that depends on who is taking the test, derived from the run's seed. */
 function personal(it: Frozen, index: number, runSeed: number) {
   const seed = mixSeed(runSeed, index + 1);
@@ -141,6 +157,19 @@ export class SharedRuns {
   db: DB;
   constructor(db: DB) { this.db = db; }
 
+  /** An adaptive test's questions, read once: they never change, and one is chosen from all of them at every answer. */
+  private banks = new Map<string, { items: Frozen[]; bank: Item[] }>();
+  private bank(r: TestRow) {
+    let b = this.banks.get(r.token);
+    if (!b) {
+      const items = JSON.parse(r.items) as Frozen[];
+      b = { items, bank: items.map((it) => ({ topic: it.topic, level: it.difficulty, guess: guessScore(it.type, it.spec), group: it.group })) };
+      if (this.banks.size >= 8) this.banks.delete(this.banks.keys().next().value!);
+      this.banks.set(r.token, b);
+    }
+    return b;
+  }
+
   status(r: TestRow, at = now()): 'draft' | 'open' | 'closed' | 'expired' {
     return r.pass_hash === null ? 'draft' : r.closed_at !== null ? 'closed' : r.expires_at !== null && r.expires_at <= at ? 'expired' : 'open';
   }
@@ -162,7 +191,7 @@ export class SharedRuns {
   /** What the start page shows, for someone who has the name and password. */
   async open(token: string, given: { test?: unknown; password?: unknown }) {
     const r = await this.enter(token, given);
-    return { title: r.title, intro: r.intro === null ? null : scopeMedia(r.intro, r), status: this.status(r), questions: (JSON.parse(r.items) as Frozen[]).length, time_limit_s: r.time_limit_s, attempts: r.attempts, answers: r.answers, expires_at: r.expires_at };
+    return { title: r.title, intro: r.intro === null ? null : scopeMedia(r.intro, r), status: this.status(r), questions: r.adaptive ?? (JSON.parse(r.items) as Frozen[]).length, adaptive: r.adaptive !== null, time_limit_s: r.time_limit_s, attempts: r.attempts, answers: r.answers, expires_at: r.expires_at };
   }
 
   /** An image of this test. Its address has a key that only comes with the questions. */
@@ -187,7 +216,7 @@ export class SharedRuns {
       const status = this.status(r, at);
       if (status !== 'open') throw new ShareError(403, status, status === 'closed' ? 'This test is closed.' : 'This test has ended.');
       const rows = this.db.prepare('SELECT name, person_hash FROM shared_runs WHERE test_id = ?').all(r.id) as { name: string; person_hash: string }[];
-      if (rows.length >= SHARE_LIMITS.runs) throw new ShareError(403, 'full', 'This test has reached the number of people it can take.');
+      if (rows.length >= (r.adaptive ? SHARE_LIMITS.adaptiveRuns : SHARE_LIMITS.runs)) throw new ShareError(403, 'full', 'This test has reached the number of people it can take.');
       const personHash = sha(`${r.id}:${person}`);
       if (r.attempts > 0) {
         if (rows.filter((x) => x.person_hash === personHash).length >= r.attempts) throw new ShareError(409, 'used', r.attempts === 1 ? 'You have already taken this test.' : `You have used all ${r.attempts} tries.`);
@@ -196,6 +225,7 @@ export class SharedRuns {
       const key = randomBytes(24).toString('base64url');
       const deadline = r.time_limit_s ? at + r.time_limit_s * 1000 : Math.min(r.expires_at ?? Infinity, at + SHARE_LIMITS.untimedMs);
       this.db.prepare('INSERT INTO shared_runs(test_id, key_hash, name, person_hash, started_at, deadline, seed) VALUES(?,?,?,?,?,?,?)').run(r.id, sha(key), name, personHash, at, deadline, randomInt(1, 2 ** 32 - 1));
+      if (r.adaptive) this.ask(r, this.find(token, key).run);
       return { key, ...this.run(token, key) };
     });
   }
@@ -216,6 +246,17 @@ export class SharedRuns {
       const used = (this.db.prepare('SELECT COUNT(*) n FROM shared_runs WHERE test_id = ? AND person_hash = ?').get(r.id, run.person_hash) as { n: number }).n;
       return scoped({ ...this.review(r, run, false), can_retry: this.status(r) === 'open' && (r.attempts === 0 || used < r.attempts) }, r);
     }
+    if (r.adaptive) {
+      // One question and how many there are in all. Nothing about its level, the person's, or the rest of the bank.
+      const asked = JSON.parse(run.asked!) as Step[];
+      const { i } = asked.at(-1)!;
+      const it = this.bank(r).items[i];
+      const p = personal(it, i, run.seed);
+      return scoped({
+        phase: 'asking' as const, title: r.title, name: run.name, now: now(), started_at: run.started_at, deadline: run.deadline, timed: r.time_limit_s !== null, of: r.adaptive,
+        question: { id: asked.length, type: it.type, prompt: p.prompt, spec: applyScramble(it.type, p.view, p.scramble) },
+      }, r);
+    }
     const items = JSON.parse(r.items) as Frozen[];
     return scoped({
       phase: 'taking' as const, title: r.title, name: run.name, now: now(), started_at: run.started_at, deadline: run.deadline, timed: r.time_limit_s !== null,
@@ -227,6 +268,52 @@ export class SharedRuns {
     }, r);
   }
 
+  // ---------------- Adaptive tests
+
+  /** What this person answered before this run (newest first) and in it. People are told apart by their browser only: anyone can type a name. */
+  private history(r: TestRow, run: RunRow): History {
+    const steps = (json: string | null) => (JSON.parse(json ?? '[]') as Step[]).flatMap((x) => (x.s === undefined ? [] : [{ i: x.i, score: x.s }]));
+    const rows = this.db.prepare('SELECT asked FROM shared_runs WHERE test_id = ? AND person_hash = ? AND id < ? ORDER BY id DESC LIMIT 50').all(r.id, run.person_hash, run.id) as { asked: string | null }[];
+    return { earlier: rows.map((x) => steps(x.asked)).filter((x) => x.length), now: steps(run.asked) };
+  }
+
+  /** Choose the next question and store it, so that reloading shows the same one. False when the run is complete. */
+  private ask(r: TestRow, run: RunRow): boolean {
+    const asked = JSON.parse(run.asked ?? '[]') as Step[];
+    if (asked.length >= r.adaptive!) return false;
+    const i = next(this.bank(r).bank, this.history(r, run), rng(mixSeed(run.seed, 1_000_000 + asked.length)));
+    if (i === null) return false;
+    this.db.prepare('UPDATE shared_runs SET asked = ? WHERE id = ?').run(JSON.stringify([...asked, { i }]), run.id);
+    return true;
+  }
+
+  /**
+   * Answer question number n (null: "I don't know") and get the next one, or the result after the last. An answer to
+   * any other question than the open one changes nothing, so a double click, a retry or a second tab is harmless.
+   */
+  answer(token: string, key: string, n: unknown, response: unknown) {
+    return tx(this.db, () => {
+      const { r, run } = this.find(token, key);
+      if (!r.adaptive) throw new ShareError(400, 'invalid', 'This test is answered as a whole.');
+      if (response === undefined) throw new ShareError(400, 'invalid', 'Send an answer, or null for "I don\'t know".');
+      const asked = JSON.parse(run.asked!) as Step[];
+      if (run.submitted_at !== null || run.deadline + SHARE_LIMITS.graceMs < now() || n !== asked.length) return this.run(token, key);
+      const { i } = asked.at(-1)!;
+      const it = this.bank(r).items[i];
+      let step: Step = { i, s: 0, a: false };
+      if (response !== null) {
+        if (tooLong(response)) throw new ShareError(400, 'invalid', `An answer is too long (at most ${SHARE_LIMITS.text} characters).`);
+        const resp = readAnswer(it, response, personal(it, i, run.seed));
+        if (!resp) throw new ShareError(400, 'invalid', 'That answer could not be read. Reload the page and try again.');
+        step = { i, s: safeGrade(it, resp).score, a: true };
+      }
+      const answers = { ...JSON.parse(run.answers), ...(response === null ? {} : { [asked.length]: response }) };
+      this.db.prepare('UPDATE shared_runs SET asked = ?, answers = ? WHERE id = ?').run(JSON.stringify([...asked.slice(0, -1), step]), JSON.stringify(answers), run.id);
+      if (!this.ask(r, this.find(token, key).run)) this.finish(r, this.find(token, key).run);
+      return this.run(token, key);
+    });
+  }
+
   private order(r: TestRow, n: number, seed: number) {
     return r.shuffle ? permutation(n, rng(mixSeed(seed, 0))) : [...Array(n).keys()];
   }
@@ -234,6 +321,7 @@ export class SharedRuns {
   /** Answers so far: {question id: response}. Replaces what was saved. Returns false once time is up. */
   save(token: string, key: string, answers: unknown): boolean {
     const { r, run } = this.find(token, key);
+    if (r.adaptive) throw new ShareError(400, 'invalid', 'This test is answered one question at a time.');
     if (run.submitted_at !== null || run.deadline + SHARE_LIMITS.graceMs < now()) return false;
     if (answers === null || typeof answers !== 'object' || Array.isArray(answers)) throw new ShareError(400, 'invalid', 'answers must be an object.');
     const n = (JSON.parse(r.items) as Frozen[]).length;
@@ -246,14 +334,21 @@ export class SharedRuns {
   /** Grade the run. Answers that arrive after the deadline are ignored: the last saved ones count. */
   submit(token: string, key: string, answers: unknown) {
     return tx(this.db, () => {
-      if (answers !== undefined) this.save(token, key, answers);
       const { r, run } = this.find(token, key);
+      if (answers !== undefined && !r.adaptive) { this.save(token, key, answers); run.answers = this.find(token, key).run.answers; }
       if (run.submitted_at === null) this.finish(r, run);
       return this.run(token, key);
     });
   }
 
   private finish(r: TestRow, run: RunRow) {
+    if (r.adaptive) {
+      const asked = (JSON.parse(run.asked ?? '[]') as Step[]).filter((x) => x.s !== undefined);
+      const shown = levels(this.bank(r).bank, this.history(r, run));
+      this.db.prepare('UPDATE shared_runs SET submitted_at = ?, score = ?, results = ?, asked = ?, levels = ? WHERE id = ? AND submitted_at IS NULL')
+        .run(Math.min(now(), run.deadline), shown?.score ?? 0, JSON.stringify(asked.map((x): ItemScore => ({ score: x.s!, answered: x.a! }))), JSON.stringify(asked), shown && JSON.stringify(shown), run.id);
+      return;
+    }
     const items = JSON.parse(r.items) as Frozen[];
     const given = JSON.parse(run.answers) as Record<string, unknown>;
     const results: ItemScore[] = items.map((it, i) => {
@@ -277,30 +372,49 @@ export class SharedRuns {
   }
 
   review(r: TestRow, run: RunRow, owner: boolean) {
-    const items = JSON.parse(r.items) as Frozen[];
     const results = JSON.parse(run.results!) as ItemScore[];
     const given = JSON.parse(run.answers) as Record<string, unknown>;
+    const show = owner || this.answersOut(r);
+    const done = {
+      phase: 'done' as const, title: r.title, name: run.name, score: run.score!, right: results.filter((x) => x.score >= RIGHT).length, blank: results.filter((x) => !x.answered).length,
+      time_ms: run.submitted_at! - run.started_at, submitted_at: run.submitted_at!, answers: r.answers,
+    };
+    if (r.adaptive) {
+      const { items } = this.bank(r);
+      const asked = JSON.parse(run.asked!) as Step[];
+      const shown = JSON.parse(run.levels ?? 'null') as Levels | null;
+      const before = this.db.prepare('SELECT levels FROM shared_runs WHERE test_id = ? AND person_hash = ? AND id < ? AND levels IS NOT NULL ORDER BY id DESC LIMIT 1').get(r.id, run.person_hash, run.id) as { levels: string } | undefined;
+      return {
+        ...done, of: asked.length, planned: r.adaptive, level: shown && levelName(shown.level), level_before: before ? levelName((JSON.parse(before.levels) as Levels).level) : null,
+        topics: (shown?.topics ?? []).filter((t) => t.level !== null).map((t) => {
+          const mine = asked.filter((x) => items[x.i].topic === t.topic);
+          return { topic: t.topic, of: mine.length, right: mine.filter((x) => x.s! >= RIGHT).length, score: t.score, level: levelName(t.level!) };
+        }),
+        questions: !show ? null : asked.map((x, n) => this.reviewed(items[x.i], x.i, n + 1, run, given)),
+      };
+    }
+    const items = JSON.parse(r.items) as Frozen[];
     const topics = new Map<string, { topic: string; of: number; right: number; score: number }>();
     items.forEach((it, i) => {
       const t = topics.get(it.topic) ?? { topic: it.topic, of: 0, right: 0, score: 0 };
       t.of++; t.score += results[i].score; t.right += results[i].score >= RIGHT ? 1 : 0;
       topics.set(it.topic, t);
     });
-    const show = owner || this.answersOut(r);
     return {
-      phase: 'done' as const, title: r.title, name: run.name, score: run.score!, right: results.filter((x) => x.score >= RIGHT).length, of: items.length, blank: results.filter((x) => !x.answered).length,
-      time_ms: run.submitted_at! - run.started_at, submitted_at: run.submitted_at!, answers: r.answers,
+      ...done, of: items.length,
       topics: [...topics.values()].map((t) => ({ ...t, score: +(t.score / t.of).toFixed(3) })),
-      questions: !show ? null : this.order(r, items.length, run.seed).map((i) => {
-        const it = items[i];
-        const p = personal(it, i, run.seed);
-        const resp = readAnswer(it, given[i + 1] ?? null, p);
-        const g = resp ? safeGrade(it, resp) : { score: 0, correct: false, detail: undefined };
-        return {
-          id: i + 1, type: it.type, prompt: p.prompt, spec: reviewView(it.type, p.view, p.scramble), response: resp,
-          result: { score: g.score, correct: g.correct, detail: g.detail, answer: revealAnswer(it.type, it.spec, it.prompt, p.seed), explanation: it.type === 'parametric' && it.explanation ? publicPrompt(it.type, it.explanation, it.spec, p.seed) : it.explanation, grade_status: 'auto' as const },
-        };
-      }),
+      questions: !show ? null : this.order(r, items.length, run.seed).map((i) => this.reviewed(items[i], i, i + 1, run, given)),
+    };
+  }
+
+  /** One question of a finished run with the given and the right answer. `id` is the number its answer was saved under. */
+  private reviewed(it: Frozen, index: number, id: number, run: RunRow, given: Record<string, unknown>) {
+    const p = personal(it, index, run.seed);
+    const resp = readAnswer(it, given[id] ?? null, p);
+    const g = resp ? safeGrade(it, resp) : { score: 0, correct: false, detail: undefined };
+    return {
+      id, type: it.type, prompt: p.prompt, spec: reviewView(it.type, p.view, p.scramble), response: resp,
+      result: { score: g.score, correct: g.correct, detail: g.detail, answer: revealAnswer(it.type, it.spec, it.prompt, p.seed), explanation: it.type === 'parametric' && it.explanation ? publicPrompt(it.type, it.explanation, it.spec, p.seed) : it.explanation, grade_status: 'auto' as const },
     };
   }
 }

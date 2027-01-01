@@ -9,13 +9,15 @@ import { parseIds } from '../lib/ids';
 
 interface Results {
   test: SharedTest;
-  runs: { id: number; name: string; started_at: number; submitted_at: number | null; time_ms: number | null; score: number | null; correct: number | null }[];
-  questions: { n: number; question_id: number; type: QType; topic: string; prompt: string; right: number; blank: number; of: number; score: number | null }[];
+  runs: { id: number; name: string; started_at: number; submitted_at: number | null; time_ms: number | null; score: number | null; correct: number | null; answered?: number; level?: string | null; person_try?: number }[];
+  questions: { n: number; question_id: number; type: QType; topic: string; prompt: string; right: number; blank: number; of: number; score: number | null; level?: number }[];
+  /** Adaptive tests: questions per topic at difficulty 1 to 5. */
+  bank?: { topic: string; levels: number[] }[];
 }
 
 const day = (t: number) => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 const settingsLine = (t: SharedTest) => [
-  `${t.questions} question${t.questions === 1 ? '' : 's'}`, t.time_limit_s ? `${+(t.time_limit_s / 60).toFixed(1)} min` : 'no time limit',
+  t.adaptive ? `fitted to each person: ${t.questions} questions from a bank of ${t.bank}` : `${t.questions} question${t.questions === 1 ? '' : 's'}`, t.time_limit_s ? `${+(t.time_limit_s / 60).toFixed(1)} min` : 'no time limit',
   t.attempts === 0 ? 'unlimited tries' : t.attempts === 1 ? 'one try' : `${t.attempts} tries`,
   t.answers === 'after' ? 'answers after submitting' : t.answers === 'closed' ? 'answers once closed' : 'answers never shown',
 ].join(' · ');
@@ -70,7 +72,8 @@ export function SharedTestPage({ id }: { id: number }) {
   const { test: t, runs, questions } = data;
   const finished = runs.filter((r) => r.submitted_at !== null);
   const draft = t.status === 'draft';
-  const shown = all || draft ? questions : questions.slice(0, 8);
+  const asked = t.adaptive && !draft ? questions.filter((q) => q.of) : questions;
+  const shown = all || (draft && !t.adaptive) ? asked : asked.slice(0, 8);
   const password = () => {
     if (draft || window.confirm('Make a new password? The old one stops working. People in the middle of the test carry on.')) act(async () => setOpened(await api.post<Opened>(`/shared-tests/${id}/password`, {})));
   };
@@ -106,13 +109,14 @@ export function SharedTestPage({ id }: { id: number }) {
       {!runs.length ? <Empty title="Nobody has taken it yet">Results appear here as people finish.</Empty> : (
         <Card className="overflow-x-auto">
           <table className="w-full text-[13.5px]">
-            <thead><tr className="text-left text-[12px] text-faint"><th className="font-normal px-4 h-9">Name</th><th className="font-normal px-3 text-right">Score</th><th className="font-normal px-3 text-right max-sm:hidden">Correct</th><th className="font-normal px-3 text-right">Time</th><th className="font-normal px-3 text-right max-sm:hidden">When</th><th /></tr></thead>
+            <thead><tr className="text-left text-[12px] text-faint"><th className="font-normal px-4 h-9">Name</th>{t.adaptive && <th className="font-normal px-3">Level</th>}<th className="font-normal px-3 text-right">{t.adaptive ? 'Knows' : 'Score'}</th><th className="font-normal px-3 text-right max-sm:hidden">Correct</th><th className="font-normal px-3 text-right">Time</th><th className="font-normal px-3 text-right max-sm:hidden">When</th><th /></tr></thead>
             <tbody>
               {runs.map((r) => (
                 <tr key={r.id} className="border-t border-line h-11">
-                  <td className="px-4 max-w-[260px] truncate">{r.submitted_at ? <Link href={`/shared/${id}/runs/${r.id}`} className="hover:underline underline-offset-2">{r.name}</Link> : r.name}</td>
+                  <td className="px-4 max-w-[260px] truncate">{r.submitted_at ? <Link href={`/shared/${id}/runs/${r.id}`} className="hover:underline underline-offset-2">{r.name}</Link> : r.name}{(r.person_try ?? 1) > 1 && <span className="text-faint"> · try {r.person_try}</span>}</td>
+                  {t.adaptive && <td className="px-3 whitespace-nowrap">{r.level ?? ''}</td>}
                   <td className="px-3 text-right tabular-nums">{r.submitted_at ? pct(r.score) : <span className="text-faint">in progress</span>}</td>
-                  <td className="px-3 text-right tabular-nums text-muted max-sm:hidden">{r.correct === null ? '' : `${r.correct} of ${t.questions}`}</td>
+                  <td className="px-3 text-right tabular-nums text-muted max-sm:hidden">{r.correct === null ? '' : `${r.correct} of ${r.answered ?? t.questions}`}</td>
                   <td className="px-3 text-right tabular-nums text-muted whitespace-nowrap">{r.time_ms === null ? '' : fmtMs(r.time_ms)}</td>
                   <td className="px-3 text-right text-muted whitespace-nowrap max-sm:hidden">{ago(r.submitted_at ?? r.started_at)}</td>
                   <td className="pr-3 text-right"><button className="px-1.5 h-6 rounded text-[12px] text-faint hover:text-bad hover:bg-hover" aria-label={`Remove ${r.name}'s attempt`} onClick={() => removeRun(r)}>Remove</button></td>
@@ -123,6 +127,18 @@ export function SharedTestPage({ id }: { id: number }) {
         </Card>
       )}</>}
 
+      {data.bank && (
+        <>
+          <h2 className="font-medium mt-8 mb-3">Question bank <span className="text-faint font-normal text-[12px]">questions per topic and difficulty</span></h2>
+          <Card className="overflow-x-auto">
+            <table className="w-full text-[13.5px]">
+              <thead><tr className="text-[12px] text-faint"><th className="font-normal px-4 h-9 text-left">Topic</th>{['Basics', '2', '3', '4', 'Expert'].map((x) => <th key={x} className="font-normal px-3 text-right">{x}</th>)}</tr></thead>
+              <tbody>{data.bank.map((b) => <tr key={b.topic} className="border-t border-line h-9"><td className="px-4 first-letter:uppercase">{b.topic}</td>{b.levels.map((n, i) => <td key={i} className={`px-3 text-right tabular-nums ${n ? 'text-muted' : 'text-warn'}`}>{n}</td>)}</tr>)}</tbody>
+            </table>
+          </Card>
+        </>
+      )}
+
       {(finished.length > 0 || draft) && (
         <>
           <h2 className="font-medium mt-8 mb-3">{draft ? 'Questions' : 'Questions, most missed first'}</h2>
@@ -130,12 +146,12 @@ export function SharedTestPage({ id }: { id: number }) {
             {shown.map((q, i) => (
               <Link key={q.n} href={`/library/${q.question_id}`} className={`flex items-center gap-3 px-4 h-12 hover:bg-hover ${i ? 'border-t border-line' : ''}`}>
                 <MdLine src={q.prompt} className="flex-1 min-w-0 text-[13.5px]" />
-                <span className="text-[12px] text-faint whitespace-nowrap max-sm:hidden">{TYPE_LABELS[q.type]}</span>
+                <span className="text-[12px] text-faint whitespace-nowrap max-sm:hidden">{q.level ? <><span className="first-letter:uppercase inline-block">{q.topic}</span> · difficulty {q.level}</> : TYPE_LABELS[q.type]}</span>
                 {!draft && <span className="text-[12.5px] text-muted tabular-nums whitespace-nowrap">{q.right} of {q.of} right{q.blank ? ` · ${q.blank} blank` : ''}</span>}
               </Link>
             ))}
           </Card>
-          {questions.length > shown.length && <Button variant="ghost" size="sm" className="mt-2" onClick={() => setAll(true)}>Show all {questions.length}</Button>}
+          {asked.length > shown.length && <Button variant="ghost" size="sm" className="mt-2" onClick={() => setAll(true)}>Show all {asked.length}</Button>}
         </>
       )}
       {opened && <PasswordDialog {...opened} onClose={() => setOpened(null)} />}

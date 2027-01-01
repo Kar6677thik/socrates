@@ -45,7 +45,7 @@ export class Stats {
         `SELECT
           (SELECT COUNT(*) FROM questions WHERE status = 'active') active,
           (SELECT COUNT(*) FROM questions WHERE status = 'draft') drafts,
-          (SELECT COUNT(*) FROM questions WHERE flagged_reason IS NOT NULL AND status != 'archived') flagged,
+          (SELECT COUNT(*) FROM questions WHERE flagged_reason IS NOT NULL AND status NOT IN ('archived', 'shared')) flagged,
           (SELECT COUNT(*) FROM attempts WHERE grade_status = 'pending') pending,
           (SELECT COUNT(*) FROM tags WHERE merged_into_id IS NULL) tags`,
       )
@@ -206,7 +206,7 @@ export class Stats {
     const at = now();
     const decayW = fsrsDecay(this.db);
     const decay = (this.db
-      .prepare(`SELECT t.path, t.name, c.card FROM srs_cards c JOIN question_tags qt ON qt.question_id = c.question_id JOIN tags t ON t.id = qt.tag_id WHERE c.due > ?`)
+      .prepare(`SELECT t.path, t.name, c.card FROM srs_cards c JOIN questions q ON q.id = c.question_id AND q.status != 'shared' JOIN question_tags qt ON qt.question_id = c.question_id JOIN tags t ON t.id = qt.tag_id WHERE c.due > ?`)
       .all(at) as { path: string; name: string; card: string }[]).reduce((m, r) => {
         const e = m.get(r.path) ?? { name: r.name, sum: 0, n: 0 };
         e.sum += cardRetrievability(JSON.parse(r.card), at, decayW);
@@ -289,7 +289,7 @@ export class Stats {
     const leafIds = new Set(leaves.map((l) => l.id));
     const recall = new Map<number, { name: string; sum: number; n: number }>();
     for (const r of this.db
-      .prepare(`SELECT t.id, t.name, c.card FROM srs_cards c JOIN question_tags qt ON qt.question_id = c.question_id JOIN tags t ON t.id = qt.tag_id WHERE c.due > ? AND t.merged_into_id IS NULL`)
+      .prepare(`SELECT t.id, t.name, c.card FROM srs_cards c JOIN questions q ON q.id = c.question_id AND q.status != 'shared' JOIN question_tags qt ON qt.question_id = c.question_id JOIN tags t ON t.id = qt.tag_id WHERE c.due > ? AND t.merged_into_id IS NULL`)
       .all(at) as { id: number; name: string; card: string }[]) {
       if (!leafIds.has(r.id)) continue;
       const e = recall.get(r.id) ?? { name: r.name, sum: 0, n: 0 };
@@ -354,6 +354,9 @@ export class Stats {
            MIN(q.difficulty) min_difficulty, MAX(q.difficulty) max_difficulty
          FROM tags t LEFT JOIN question_tags qt ON qt.tag_id = t.id LEFT JOIN questions q ON q.id = qt.question_id AND q.status = 'active'
          WHERE t.merged_into_id IS NULL AND NOT EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = t.id AND c.merged_into_id IS NULL)
+           -- a tag used only for other people's questions is not a gap in the owner's
+           AND NOT (EXISTS (SELECT 1 FROM question_tags x JOIN questions s ON s.id = x.question_id WHERE x.tag_id = t.id AND s.status = 'shared')
+             AND NOT EXISTS (SELECT 1 FROM question_tags x JOIN questions s ON s.id = x.question_id WHERE x.tag_id = t.id AND s.status NOT IN ('shared', 'archived')))
          GROUP BY t.id ORDER BY questions ASC, difficulty_levels ASC LIMIT ?`,
       )
       .all(limit);

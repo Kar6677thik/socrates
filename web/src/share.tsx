@@ -1,18 +1,23 @@
 // The page behind a shared test's link. People who open it have no account: it only talks to /api/shared/<token>.
-import { StrictMode, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 import type { PublicQuestion } from './lib/api';
 import { Md } from './lib/md';
-import { Button, Field, Toaster, toast } from './components/ui';
-import { emptyAnswer, fromResponse, hasAnswer, toResponse, type Answer, type SetAnswer } from './components/answers';
+import { Button, Field, Modal, Toaster, toast } from './components/ui';
+import { AnswerInput, MULTILINE, TEXT_TYPES, answerKeys, displayPrompt, emptyAnswer, fromResponse, hasAnswer, toResponse, type Answer, type SetAnswer } from './components/answers';
+import { clock } from './components/Feedback';
+import { useKeys } from './lib/keys';
+import { fmtMs } from './lib/api';
 import { ExamScreen } from './components/ExamScreen';
 import { SharedResult, sharedQuestion, type SharedRunResult } from './components/SharedResult';
 
 interface Entry { test: string; password: string }
-interface Info { title: string; intro: string | null; status: 'open' | 'closed' | 'expired'; questions: number; time_limit_s: number | null; attempts: number; answers: 'after' | 'closed' | 'never'; expires_at: number | null }
+interface Info { title: string; intro: string | null; status: 'open' | 'closed' | 'expired'; questions: number; adaptive: boolean; time_limit_s: number | null; attempts: number; answers: 'after' | 'closed' | 'never'; expires_at: number | null }
 interface Taking { phase: 'taking'; title: string; name: string; now: number; started_at: number; deadline: number; timed: boolean; questions: Pick<PublicQuestion, 'id' | 'type' | 'prompt' | 'spec'>[]; answers: Record<string, unknown> }
-type Run = Taking | (SharedRunResult & { can_retry: boolean });
+/** An adaptive test shows one question at a time; the server picks the next from the answers so far. */
+interface Asking { phase: 'asking'; title: string; name: string; now: number; started_at: number; deadline: number; timed: boolean; of: number; question: Taking['questions'][number] }
+type Run = Taking | Asking | (SharedRunResult & { can_retry: boolean });
 
 const token = location.pathname.split('/')[2] ?? '';
 const RUN_KEY = `run:${token}`;
@@ -81,6 +86,7 @@ function App() {
       </Page>
     );
   if (!ready) return null;
+  if (run?.phase === 'asking' && key && !again) return <Ask key={key} run={run} runKey={key} onNext={setRun} />;
   if (run?.phase === 'taking' && key) return <Take key={key} run={run} runKey={key} onDone={setRun} />;
   if (run?.phase === 'done' && !again)
     return (
@@ -128,18 +134,19 @@ function Enter({ onEnter, onBack }: { onEnter: (info: Info, entry: Entry) => voi
   );
 }
 
-function Start({ info, entry, name: known, onStart, onBack }: { info: Info; entry: Entry; name: string; onStart: (key: string, run: Taking) => void; onBack?: () => void }) {
+function Start({ info, entry, name: known, onStart, onBack }: { info: Info; entry: Entry; name: string; onStart: (key: string, run: Run) => void; onBack?: () => void }) {
   const [name, setName] = useState(known);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const start = async () => {
     setBusy(true);
     setProblem(null);
-    try { const { key, ...run } = await call<Taking & { key: string }>('POST', '/start', { ...entry, name, person: person() }); onStart(key, run as Taking); }
+    try { const { key, ...run } = await call<Run & { key: string }>('POST', '/start', { ...entry, name, person: person() }); onStart(key, run as Run); }
     catch (e: any) { setProblem(e.message); setBusy(false); }
   };
   const facts = [
-    `${info.questions} question${info.questions === 1 ? '' : 's'}`,
+    `${info.questions} question${info.questions === 1 ? '' : 's'}${info.adaptive ? ', one at a time. You cannot go back to an earlier one' : ''}`,
+    ...(info.adaptive ? ['It starts with the basics and gets harder as you do well. If you do not know an answer, say so: a guess only gives you questions that do not fit you', 'Come back in this browser and it carries on from your level, with new questions'] : []),
     info.time_limit_s ? `${minutes(info.time_limit_s)}. The clock starts when you press Start and keeps running if you leave the page` : 'No time limit',
     info.attempts === 0 ? 'Take it as often as you like' : info.attempts === 1 ? 'One try' : `${info.attempts} tries`,
     info.answers === 'after' ? 'You see your score, the answers and explanations at the end' : info.answers === 'closed' ? 'You see your score at the end, and the answers once the test has closed' : 'You see your score at the end',
@@ -169,6 +176,95 @@ function Start({ info, entry, name: known, onStart, onBack }: { info: Info; entr
         )}
       </div>
     </Page>
+  );
+}
+
+/** One question of an adaptive test. Answering it brings the next; there is no way back. */
+function Ask({ run, runKey, onNext }: { run: Asking; runKey: string; onNext: (r: Run) => void }) {
+  const q = useMemo(() => sharedQuestion(run.question), [run.question]);
+  const [given, setGiven] = useState<{ id: number; a: Answer } | null>(null);
+  const a = given?.id === q.id ? given.a : emptyAnswer(q);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [ending, setEnding] = useState(false);
+  const [skew] = useState(() => Date.now() - run.now);
+  const [, tick] = useState(0);
+  const firstField = useRef<any>(null);
+  const buttons = useRef<HTMLElement>(null);
+  const sending = useRef(false);
+  const ready = hasAnswer(q, a);
+  const left = run.timed ? run.deadline + skew - Date.now() : null;
+
+  useEffect(() => {
+    const t = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, []);
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    // Else Enter would press the button used for the question before.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    if (TEXT_TYPES.has(q.type)) setTimeout(() => firstField.current?.focus(), 0);
+  }, [q]);
+  const set: SetAnswer = (patch) => setGiven((g) => ({ id: q.id, a: { ...(g?.id === q.id ? g.a : emptyAnswer(q)), ...patch } }));
+
+  /** The number of the question goes along, so sending twice (a retry, a second tab) never skips one. */
+  const send = async (answer: unknown, end = false) => {
+    if (sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setProblem(null);
+    try {
+      const r = answer === undefined ? null : await call<Run>('POST', '/run/answer', { n: q.id, answer }, runKey);
+      onNext(end && r?.phase !== 'done' ? await call<Run>('POST', '/run/submit', {}, runKey) : r!);
+    } catch (e: any) { setProblem(e.code === 'offline' ? 'No connection. Your answer was not sent. Try again.' : e.message); }
+    sending.current = false;
+    setBusy(false);
+  };
+  const late = useRef(() => {});
+  late.current = () => {
+    if (sending.current) { setTimeout(() => late.current(), 300); return; } // an answer is on its way: let it land first
+    toast("Time's up. Marking your answers."); 
+    setEnding(false);
+    send(ready ? toResponse(q, a) : undefined, true);
+  };
+  useEffect(() => {
+    if (!run.timed) return;
+    const t = setTimeout(() => late.current(), Math.max(0, run.deadline + skew - Date.now()));
+    return () => clearTimeout(t);
+  }, [run.timed, run.deadline, skew]);
+
+  const next = () => { if (ready) send(toResponse(q, a)); };
+  useKeys(ending || busy ? {} : { Enter: () => { if (MULTILINE.has(q.type) || buttons.current?.contains(document.activeElement)) return false; next(); }, 'mod+Enter': next, ...answerKeys(q, a, set, false) });
+  return (
+    <div className="min-h-full flex flex-col">
+      <header className="sticky top-0 z-10 flex items-center justify-between gap-3 px-6 max-sm:px-4 h-12 text-[12.5px] text-muted border-b border-line bg-bg/95 backdrop-blur">
+        <span className="font-medium text-text truncate">{run.title}</span>
+        <span className="tabular-nums whitespace-nowrap">Question {q.id} of {run.of}</span>
+        <span role="timer" className={`tabular-nums ${left !== null && left < 60_000 ? 'text-bad' : ''}`}>{left !== null ? clock(left) : fmtMs(Math.floor((Date.now() - run.started_at - skew) / 1000) * 1000)}</span>
+      </header>
+      <div className="h-0.5 bg-elev" aria-hidden><div className="h-full bg-accent transition-[width]" style={{ width: `${((q.id - 1) / run.of) * 100}%` }} /></div>
+      <div key={q.id} className="flex-1 w-full max-w-[760px] mx-auto px-6 max-sm:px-4 pt-8 max-md:pt-5 pb-24 fade-in">
+        <Md src={displayPrompt(q)} className="text-[17px] leading-[1.65]" />
+        <div className="mt-7"><AnswerInput q={q} a={a} set={busy ? () => {} : set} firstField={firstField} /></div>
+        {problem && <p role="alert" className="mt-5 text-bad">{problem}</p>}
+      </div>
+      <footer ref={buttons} className="sticky bottom-0 border-t border-line bg-bg/95 backdrop-blur">
+        <div className="max-w-[760px] mx-auto px-6 max-sm:px-4 min-h-14 py-2.5 flex flex-wrap items-center gap-2">
+          <Button variant="ghost" size="sm" disabled={busy} onClick={() => setEnding(true)}>End test</Button>
+          <div className="ml-auto flex items-center gap-2">
+            <Button disabled={busy} onClick={() => send(null)}>I don't know</Button>
+            <Button variant="primary" disabled={busy || !ready} onClick={next} kbd="↵">{busy ? 'Sending…' : q.id === run.of ? 'Finish' : 'Next'}</Button>
+          </div>
+        </div>
+      </footer>
+      <Modal open={ending} onClose={() => setEnding(false)} title="End the test now?">
+        <p className="text-[13.5px]">{q.id === 1 ? 'You have not answered anything yet.' : `Your level will come from the ${q.id - 1} question${q.id === 2 ? '' : 's'} you have answered. The open question does not count.`}</p>
+        <div className="flex justify-end gap-2 mt-5">
+          <Button variant="ghost" onClick={() => setEnding(false)}>Keep going</Button>
+          <Button variant="primary" autoFocus onClick={() => { setEnding(false); send(undefined, true); }}>End test</Button>
+        </div>
+      </Modal>
+    </div>
   );
 }
 

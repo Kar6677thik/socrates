@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLocation } from 'wouter';
-import { api, useApi, invalidate, TYPES, TYPE_LABELS, ago, pct, fmtMs, fmtDue, tagLabel, useTagNames, type Question, type QType, type SourceRef } from '../lib/api';
+import { STATUS_LABELS, api, useApi, invalidate, TYPES, TYPE_LABELS, ago, pct, fmtMs, fmtDue, tagLabel, useTagNames, type Question, type QType, type SourceRef } from '../lib/api';
 import { Md, firstAlt } from '../lib/md';
 import { useKeys } from '../lib/keys';
 import { Button, Field, Badge, Card, Segmented, toast, Kbd, SourceLine } from '../components/ui';
@@ -368,9 +368,9 @@ export default function Editor({ id }: { id?: number }) {
   };
 
   const status = async (st: string) => {
-    await api.post('/questions/status', { ids: [id], status: st });
-    invalidate('/questions', '/home');
-    toast(`Question ${st === 'active' ? 'activated' : st}`);
+    try { await api.post('/questions/status', { ids: [id], status: st }); } catch (e: any) { return toast(e.message, 'bad'); }
+    invalidate('/questions', '/home', '/tags');
+    toast(st === 'shared' ? 'Kept for shared tests only' : `Question ${st === 'active' ? 'activated' : st}`);
   };
 
   useKeys({ 'mod+s': save, 'mod+Enter': save, Escape: () => nav('/library') }, { allowInInput: ['Escape'] });
@@ -384,12 +384,13 @@ export default function Editor({ id }: { id?: number }) {
         <div className="flex items-center gap-3">
           <button onClick={() => nav('/library')} className="text-muted hover:text-text text-[13px]">← Library</button>
           <h1 className="text-[17px] font-semibold">{id ? `Question #${id}` : 'New question'}</h1>
-          {q && q.status !== 'active' && <Badge>{q.status}</Badge>}
+          {q && q.status !== 'active' && <Badge>{STATUS_LABELS[q.status]}</Badge>}
           {q?.flagged_reason && <Badge tone="warn">flagged: {q.flagged_reason}</Badge>}
         </div>
         <div className="flex gap-2">
           {q?.flagged_reason && <Button size="sm" onClick={async () => { await api.post(`/questions/${id}/flag`, { reason: null }); invalidate('/questions', '/home'); }}>Clear flag</Button>}
-          {q && q.status !== 'active' && <Button size="sm" onClick={() => status('active')}>Activate</Button>}
+          {q && q.status !== 'active' && <Button size="sm" onClick={() => status('active')}>{q.status === 'shared' ? 'Add to my practice' : 'Activate'}</Button>}
+          {q && q.status === 'active' && <Button size="sm" variant="ghost" title="Keep for shared tests only, out of your own practice" onClick={() => status('shared')}>Sharing only</Button>}
           {q && q.status === 'active' && <Button size="sm" variant="ghost" onClick={() => status('suspended')}>Suspend</Button>}
           {q && q.status !== 'archived' && <Button size="sm" variant="danger" onClick={() => status('archived')}>Archive</Button>}
           <Button variant="primary" onClick={save} disabled={saving} kbd="Ctrl S">{id ? 'Save' : 'Create'}</Button>

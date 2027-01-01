@@ -136,6 +136,7 @@ export function shareServer(db: DB, cfg: ShareConfig, tries: { visitor: number; 
   });
   api.get('/:token/run', (c) => c.json(runs.run(c.req.param('token'), key(c))));
   api.put('/:token/run/answers', async (c) => c.json({ saved: runs.save(c.req.param('token'), key(c), (await body(c)).answers) }));
+  api.post('/:token/run/answer', async (c) => { const b = await body(c); return c.json(runs.answer(c.req.param('token'), key(c), b.n, b.answer)); });
   api.post('/:token/run/submit', async (c) => c.json(runs.submit(c.req.param('token'), key(c), (await body(c)).answers)));
   api.get('/:token/media/:key/:file', (c) => {
     const file = c.req.param('file');

@@ -27,7 +27,7 @@ COPY src/ src/
 COPY web/ web/
 COPY tests/ tests/
 COPY scripts/ scripts/
-RUN npm run typecheck && npx tsc -p web/tsconfig.json --noEmit && SOCRATES_EMBEDDINGS=off npm test && npm run build
+RUN npm run typecheck && npx tsc -p web/tsconfig.json --noEmit && npm run build && SOCRATES_EMBEDDINGS=off npm test
 
 # ---- all-MiniLM-L6-v2 (8-bit, ~23 MB) into /models, loaded with the pruned runtime modules; the runtime never downloads.
 FROM deps AS model

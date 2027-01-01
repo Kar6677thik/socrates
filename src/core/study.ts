@@ -71,8 +71,8 @@ export class Study {
   }
 
   /** Active, unflagged question ids matching the filters. */
-  private pool(c: SessionConfig): number[] {
-    const where = [`q.status = 'active'`, 'q.flagged_reason IS NULL'];
+  private pool(c: SessionConfig, forSharing = false): number[] {
+    const where = [forSharing ? `q.status IN ('active', 'shared')` : `q.status = 'active'`, 'q.flagged_reason IS NULL'];
     const args: any[] = [];
     if (c.question_ids?.length) { where.push(`q.id IN (${c.question_ids.map(() => '?').join(',')})`); args.push(...c.question_ids); }
     if (c.tags?.length) {
@@ -174,8 +174,9 @@ export class Study {
     return this.poolIds(input).length;
   }
 
-  poolIds(input: unknown): number[] {
-    return this.pool(this.resolveTagIds(SessionConfig.parse(input)));
+  /** forSharing: also the questions kept only for shared tests, which never come up in the owner's own practice. */
+  poolIds(input: unknown, forSharing = false): number[] {
+    return this.pool(this.resolveTagIds(SessionConfig.parse(input)), forSharing);
   }
 
   /** Tag ids (stable across renames; a merged tag counts as the tag it was merged into) become tag paths. */

@@ -92,15 +92,15 @@ export class Tags {
     const rows = this.db
       .prepare(
         `WITH counts AS (
-           SELECT qt.tag_id, COUNT(*) n FROM questions q JOIN question_tags qt ON qt.question_id = q.id
-           WHERE q.status IN ('active','draft') GROUP BY qt.tag_id)
-         SELECT t.id, t.name, t.path, t.description, t.parent_id, COALESCE(c.n, 0) AS questions,
+           SELECT qt.tag_id, SUM(q.status != 'shared') n, SUM(q.status = 'shared') shared FROM questions q JOIN question_tags qt ON qt.question_id = q.id
+           WHERE q.status IN ('active','draft','shared') GROUP BY qt.tag_id)
+         SELECT t.id, t.name, t.path, t.description, t.parent_id, COALESCE(c.n, 0) AS questions, COALESCE(c.shared, 0) AS shared,
           (SELECT group_concat(alias_slug, ', ') FROM tag_aliases a WHERE a.tag_id = t.id) AS aliases
          FROM tags t LEFT JOIN counts c ON c.tag_id = t.id WHERE t.merged_into_id IS NULL ORDER BY t.path`,
       )
       .all() as {
       id: number; name: string; path: string; description: string | null; parent_id: number | null;
-      questions: number; aliases: string | null;
+      questions: number; shared: number; aliases: string | null;
     }[];
     let stats = new Map<number, { attempts: number; accuracy: number | null }>();
     if (opts.withStats) {
@@ -129,6 +129,7 @@ export class Tags {
       description: r.description ?? undefined,
       questions: r.questions,
       subtree_questions: r.total,
+      ...(r.shared ? { sharing_only: r.shared } : {}),
       aliases: r.aliases ? r.aliases.split(', ') : undefined,
       ...(opts.withStats ? stats.get(r.id) ?? { attempts: 0, accuracy: null } : {}),
     }));

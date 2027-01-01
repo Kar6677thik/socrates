@@ -1,5 +1,7 @@
 import { QueryClient, useQuery } from '@tanstack/react-query';
 
+export const STATUS_LABELS: Record<string, string> = { active: 'active', draft: 'draft', suspended: 'suspended', archived: 'archived', shared: 'sharing only' };
+
 export const qc = new QueryClient({
   defaultOptions: { queries: { staleTime: 15_000, refetchOnWindowFocus: true, retry: 1, networkMode: 'always' } },
 });
@@ -103,7 +105,8 @@ export interface Question {
   /** The note or card in another app this question was made from. */
   source: SourceRef | null;
   group_id: string | null;
-  status: 'draft' | 'active' | 'suspended' | 'archived';
+  /** shared: kept only for shared tests, never in your own practice. */
+  status: 'draft' | 'active' | 'suspended' | 'archived' | 'shared';
   flagged_reason: string | null;
   near_duplicate_of: number[] | null;
   version: number;
@@ -120,6 +123,8 @@ export interface TagNode {
   description?: string;
   questions: number;
   subtree_questions: number;
+  /** Questions kept for shared tests; not in the other counts. */
+  sharing_only?: number;
   aliases?: string[];
   attempts?: number;
   accuracy?: number | null;
@@ -182,7 +187,7 @@ export function useTagNames() {
 
 export const pct = (x: number | null | undefined) => (x == null ? '–' : `${Math.round(x * 100)}%`);
 export const fmtMs = (ms: number) => {
-  if (ms < 1000) return `${ms}ms`;
+  if (ms > 0 && ms < 1000) return `${ms}ms`;
   const s = Math.round(ms / 1000);
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
