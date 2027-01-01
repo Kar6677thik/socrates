@@ -243,6 +243,11 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX shared_runs_test ON shared_runs(test_id);
   `,
+  /* 7: shared tests moved to a database of their own (share-db.ts), so the public process never opens this one.
+        The version with these tables was never deployed. */ `
+  DROP TABLE shared_runs;
+  DROP TABLE shared_tests;
+  `,
 ];
 
 export function openDb(path = DEFAULT_DB_PATH): DB {
@@ -267,12 +272,12 @@ function migrate(db: DB, path: string, fresh: boolean) {
   }
 }
 
-/** Run fn in a transaction (nested calls join the outer one). */
-let depth = 0;
+/** Run fn in a transaction (nested calls on the same database join the outer one). */
+const open = new WeakSet<DB>();
 export function tx<T>(db: DB, fn: () => T): T {
-  if (depth > 0) return fn();
-  depth++;
+  if (open.has(db)) return fn();
   db.exec('BEGIN IMMEDIATE');
+  open.add(db);
   try {
     const out = fn();
     db.exec('COMMIT');
@@ -281,7 +286,7 @@ export function tx<T>(db: DB, fn: () => T): T {
     db.exec('ROLLBACK');
     throw e;
   } finally {
-    depth--;
+    open.delete(db);
   }
 }
 

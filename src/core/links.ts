@@ -30,6 +30,8 @@ export const links = {
   /** The link given to other people. Undefined when sharing is not set up. */
   sharedTest: (token: string) => (shareOrigin() ? `${shareOrigin()}/t/${token}` : undefined),
   sharedTestsPage: () => `${webOrigin()}/shared`,
+  /** The owner's page of one shared test: settings, results, and the button that opens it to people. */
+  sharedTestPage: (tid: unknown) => (id(tid) ? `${webOrigin()}/shared/${tid}` : undefined),
   /** One tap starts this session; the page reads the parameters and starts it. Tags are ids, not paths. */
   start(cfg: { mode?: Mode; tagIds?: number[]; limit?: number }): string {
     const p = new URLSearchParams({ mode: cfg.mode ?? 'adaptive' });

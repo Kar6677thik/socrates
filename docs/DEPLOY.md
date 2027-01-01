@@ -6,16 +6,20 @@ Socrates runs in k3s on Megatron as a hand-reviewed namespace, set up the same w
 |---|---|---|---|
 | UI + API | `https://socrates.<tailnet>.ts.net` | your devices on the tailnet (`tailscale serve`, tailnet policy grant) | password + authenticator code |
 | MCP | `https://socrates-mcp.karthiksurkanti.in/mcp` | the internet, through the Cloudflare tunnel, **only** `/mcp` and `/.well-known/oauth-protected-resource[/mcp]` | Orbit Identity OAuth, owner only |
-| Shared tests | `https://tests.karthiksurkanti.in/t/<token>` | the internet, through the Cloudflare tunnel, **only** `/t/…`, `/assets/…`, `/icon.svg` and `/api/shared/…` | none: whoever has a test's link can take that test |
+| Shared tests | `https://tests.karthiksurkanti.in/t/<token>` | the internet, through the Cloudflare tunnel, **only** `/t/…`, `/assets/…`, `/icon.svg` and `/api/shared/…` | per test: the link, its test name and its password, all three |
 
-These are separate listeners in one process (`:8080`, `:8081` and `:8082`). The public ones answer 404 to everything except their own paths, so even a wrong tunnel rule can't expose the UI.
+The UI and MCP are separate listeners in one process (`:8080` and `:8081`). Shared tests are a pod of their own (`socrates-share`, `:8082`) that has neither. The public ones answer 404 to everything except their own paths, so even a wrong tunnel rule can't expose the UI.
 
 ## Security model
 
 - **Pod:** Pod Security `restricted`, read-only root filesystem, no capabilities, non-root `1654`, no service-account token, default-deny NetworkPolicy, **no egress at all**. The embedding model is inside the image and Identity's public keys are a mounted ConfigMap, so the pod never needs the network.
 - **UI listener:** exact Host allow-list; HTTPS required, seen through `X-Forwarded-Proto` only from the node (`10.42.0.1`); owner session cookie (`__Host-`, HttpOnly, Secure, SameSite=Strict, 30 min idle, 12 h max, in memory so a restart signs you out); login throttled to 5 failures per 15 min, TOTP codes single-use. Writes need a JSON body (forces a CORS preflight), a matching `Origin` and no cross-site fetch metadata.
 - **MCP listener:** RFC 9068 access tokens (`typ: at+jwt`), ES256 only, exact issuer and audience, `exp` required, 60 s skew, owner `sub` only, no client-credentials tokens. Scopes: `socrates.read` for the read tools, `socrates.write` for every tool that changes something; tools outside the token's scopes are not even listed. Browser `Origin` must be `https://claude.ai` (or absent). 1 MiB body limit, 90 requests per minute.
-- **Shared-tests listener:** no login, and no cookie or token of the owner's means anything there. Every call names a test by its token (144 random bits) and can only reach that test's frozen copy. Right answers never leave the server before submitting, and anything whose order would give them away is scrambled per person. The server keeps the time and the marks. A run is opened by a key only that browser has (stored as a hash). Question types that would run a stranger's code or SQL are refused. Uploaded images are served only if the test uses them. 256 KiB body limit; limits per visitor (`CF-Connecting-IP`, believed only from the trusted proxy), per attempt and per test (500 attempts); strict CSP, `noindex`. Links expire (30 days unless changed) and can be closed or deleted at any time. Takers' names and answers are stored until the owner deletes them.
+- **Shared tests, kept apart:** the public pod mounts one small volume with the shared tests and people's answers. It has no library, Secret, ConfigMap, owner login or egress, its root filesystem is read-only, and it can't reach the main pod. The process refuses to start with any of the owner's settings, or outside Node's permission model (no child processes, workers or addons). That model doesn't cover `node:sqlite`, so the container is the real boundary. Its database connection may only read tests and write runs. The main pod opens the same file distrustfully: no links, triggers or views, `trusted_schema` off, defensive mode.
+- **If the public pod were broken into anyway:** the attacker could read and change the shared tests (right answers included) and people's names, answers and scores, and take the sharing page down. They could also write to that one volume: local-path volumes have no size limit, so they could fill the node's disk. They would not have the library, your login, any key, or a network connection to anything else.
+- **Getting into a shared test:** the link (144 random bits), the test name and a password made by the server (59 random bits, stored only as a scrypt hash, shown once). A wrong link, name or password, and a draft, all give the same answer after the same work, and the page looks the same for every link. 15 wrong tries per visitor and test in 15 minutes, 200 per test in an hour. Agents can only prepare drafts: the owner opens a test in the app, which is what makes its password, and agents never see it.
+- **Taking a shared test:** no cookie or token of the owner's means anything there, and every call can only reach the frozen copy of the test it names. Right answers never leave the server before submitting, and anything whose order would give them away is scrambled per person. The server keeps the time and the marks. A run is opened by a key only that browser has (stored as a hash). Question types that would run a stranger's code or SQL are refused. Images are copies kept with the test, at addresses only people who got in are given. 256 KiB body limit; limits per visitor (`CF-Connecting-IP`, believed only from the trusted proxy), per attempt and per test (500 attempts); strict CSP, `noindex`. Tests expire (30 days unless changed) and can be closed or deleted at any time. Takers' names and answers are stored until the owner deletes them.
+- **Text from others:** questions written by agents and names typed by strangers are escaped before they are shown, and the app's Content-Security-Policy allows no inline scripts.
 - **Code runner:** submitted JavaScript runs in a separate Node process with the permission model on and nothing granted (no files, child processes or workers), an empty environment, a 64 MB heap and a 5 s kill. Node before v25 doesn't restrict network access through the permission model; the pod's empty egress policy covers that.
 
 ## What you need
@@ -74,13 +78,14 @@ Socrates refuses to start if the file has no P-256 key or contains a private key
 ## 3. Apply
 
 ```bash
-kubectl get svc -A -o wide | grep '10.43.0.10'        # 10.43.0.105 must be free
+kubectl get svc -A -o wide | grep '10.43.0.10'        # 10.43.0.105 and 10.43.0.107 must be free
 TAILNET=$(tailscale status --json | sed -n 's/^ *"MagicDNSSuffix": "\([^.]*\)\..*/\1/p' | head -n1)
 sed "s/IMAGE_DIGEST/<digest from step 1>/; s/TAILNET_NAME/${TAILNET:?}/" deploy/socrates.yaml > /tmp/socrates.yaml
 grep -nE 'IMAGE_DIGEST|TAILNET_NAME' /tmp/socrates.yaml   # must print nothing
 kubectl apply --dry-run=server -f /tmp/socrates.yaml
 kubectl apply -f /tmp/socrates.yaml
 kubectl -n socrates rollout status deploy/socrates
+kubectl -n socrates rollout status deploy/socrates-share
 ```
 
 ## 4. Tailnet access (UI)
@@ -122,23 +127,23 @@ Done in the Orbit Cloud thread, with your OK, in this order:
 
 ### Shared tests
 
-Optional. Without `SOCRATES_SHARE_PORT` and `SOCRATES_SHARE_ORIGIN` there is no public listener and the Share button says so. To turn it on, apply `deploy/socrates.yaml` (port, Service port, NetworkPolicy and the two variables), then add the tunnel route above the catch-all:
+Optional. Without `SOCRATES_SHARE_ORIGIN` the Share button says sharing is not set up. To turn it on, apply `deploy/socrates.yaml` (the `socrates-share` Deployment, volume, Service and NetworkPolicy), then add the tunnel route above the catch-all:
 
 ```yaml
 - hostname: tests.karthiksurkanti.in
   path: ^/(t/[\w-]+|assets/[\w.-]+|icon\.svg|api/shared/.+)$
-  service: http://10.43.0.105:8082
+  service: http://10.43.0.107:8082
 - hostname: tests.karthiksurkanti.in
   service: http_status:404
 ```
 
 then `cloudflared tunnel route dns main tests.karthiksurkanti.in` and restart the tunnel service; add the `deploy/routes.json` entry too. Don't put a Cloudflare challenge or cache rule on `/api/shared/`.
 
-To switch sharing off completely, remove the two variables and restart: every link stops, nothing is deleted.
+To switch sharing off at once: `kubectl -n socrates scale deploy/socrates-share --replicas=0`. Every link stops, nothing is deleted, and the rest of Socrates is not affected.
 
 ## 6. Backups
 
-The app writes a verified copy (`VACUUM INTO` + `PRAGMA integrity_check`) to `/data/backups` once a day, shortly after 00:00 UTC, keeps 14, and records the result in `backup-status.json`. Settings → Data → *Back up now* makes one on demand.
+The app writes a verified copy (`VACUUM INTO` + `PRAGMA integrity_check`) to `/data/backups` once a day, shortly after 00:00 UTC, keeps 14, and records the result in `backup-status.json`. Settings → Data → *Back up now* makes one on demand. The shared tests are copied to `share-<date>.db` in the same place (the newest 3 are kept).
 
 Off-node: create the restic Secret, then apply the CronJob (02:30 UTC daily):
 
@@ -158,6 +163,8 @@ It ships `/data/backups` and `/data/media` (not the model). Orbit's *Jobs & back
 
 Test this once before relying on it. Steps are at the top of `deploy/restore.yaml`: scale to zero, run the job, scale back. The current database is moved to `/data/pre-restore/`, never deleted.
 
+The shared tests are separate and the job leaves them alone. To bring them back, scale `socrates` and `socrates-share` to zero and, as root on the node, replace `share.db` in the `socrates-share` volume with a `share-<date>.db` copy (remove the old `-wal` and `-shm` files, and give it to `1654:1654`).
+
 ## 7. Checks after install
 
 - From your laptop: the UI without a session shows the sign-in screen; `curl https://socrates.<tailnet>.ts.net/api/home` returns 401.
@@ -166,7 +173,8 @@ Test this once before relying on it. Steps are at the top of `deploy/restore.yam
 - No egress from the pod: `kubectl -n socrates exec deploy/socrates -- node -e "fetch('https://example.com').then(()=>console.log('OPEN'),()=>console.log('blocked'))"` prints `blocked`.
 - After step 5: `curl -s https://socrates-mcp.karthiksurkanti.in/.well-known/oauth-protected-resource` shows the metadata, `curl -si https://socrates-mcp.karthiksurkanti.in/mcp` returns 401 with `WWW-Authenticate`, and `https://socrates-mcp.karthiksurkanti.in/` returns 404.
 
-- Shared tests: `https://tests.karthiksurkanti.in/`, `/api/home`, `/mcp` and `/library` all return 404; a made-up `/t/aaaaaaaaaaaaaaaaaaaaaaaa` shows "This link does not work"; a real link opens on a phone that is off the tailnet.
+- Shared tests: `https://tests.karthiksurkanti.in/`, `/api/home`, `/mcp` and `/library` all return 404; a made-up `/t/aaaaaaaaaaaaaaaaaaaaaaaa` and a real link show the same form; a wrong password is refused; the right one opens the test on a phone that is off the tailnet.
+- The public pod is alone: `kubectl -n socrates exec deploy/socrates-share -- node -e "const f=require('fs');console.log(f.existsSync('/data/socrates.db'),f.existsSync('/run/socrates'));for(const u of ['http://10.43.0.105:8080/health/live','https://example.com'])fetch(u,{signal:AbortSignal.timeout(4000)}).then(()=>console.log('OPEN',u),()=>console.log('blocked',u))"` prints `false false` and `blocked` twice.
 
 ## Updating
 
@@ -194,7 +202,9 @@ Build, import and apply with the new digest (steps 1 and 3). `Recreate` stops th
 | `SOCRATES_CREDENTIAL_FILE`, `SOCRATES_TOTP_FILE` | Owner login files. |
 | `SOCRATES_MCP_PORT`, `SOCRATES_MCP_PUBLIC_ORIGIN`, `SOCRATES_MCP_ALLOWED_ORIGINS` | The OAuth MCP listener. |
 | `SOCRATES_OAUTH_ISSUER`, `SOCRATES_OAUTH_RESOURCE`, `SOCRATES_OAUTH_ALLOWED_SUBJECTS`, `SOCRATES_OAUTH_JWKS_FILE` | Token checks. `SOCRATES_OAUTH_ALLOWED_CLIENTS` optionally limits client ids. |
-| `SOCRATES_SHARE_PORT`, `SOCRATES_SHARE_ORIGIN` | The public listener for shared tests and the address its links use. Unset: sharing is off. Locally the port alone is enough (links use `http://localhost:<port>`). |
+| `SOCRATES_SHARE_ORIGIN` | The public address of shared tests, for both pods. Unset: sharing is off. |
+| `SOCRATES_SHARE_PORT` | The port of the share server (`src/server/share-main.ts`). Locally, set it for both processes instead of the origin; links then use `http://localhost:<port>`. |
+| `SOCRATES_SHARE_DIR` | Where the shared tests' database is (default: `share/` in the data directory). Required for the share server when it is public. |
 | `SOCRATES_REWARDS_URL`, `SOCRATES_REWARDS_KEY_FILE` | Hey Ann's reward intake and Socrates' signing key (PKCS#8 P-256). Unset: rewards stay in the outbox. See `docs/REWARDS.md`. |
 | `SOCRATES_DATA`, `SOCRATES_MODELS`, `SOCRATES_MODELS_OFFLINE` | Data directory; model directory; `1` = never download the model. |
 | `SOCRATES_URL` | Origin for the openable links in MCP results and study tasks (defaults to `SOCRATES_PUBLIC_ORIGIN`). |

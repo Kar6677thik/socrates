@@ -1,40 +1,27 @@
-// Shared tests: a mock test other people take from a link, without an account. Each one is a frozen copy of its
-// questions, so later edits never change a test that is already out. Nothing here touches the owner's attempts,
-// schedule, mastery or rewards: takers' answers live only in shared_runs.
-//
-// What a taker's browser receives before submitting must not give the answer away. publicSpec() alone is not enough:
-// the owner's UI shuffles in the browser, so ordering items arrive in the right order, matching pairs line up, and so
-// on. Every run therefore gets its own server-side scramble, and answers are translated back before grading.
-import { createHash, randomBytes, randomInt } from 'node:crypto';
+// Sharing tests, the owner's side: mock tests other people take from a link, without an account. Each one is a frozen
+// copy of its questions in the shared tests' own database, so later edits never change a test that is already out, and
+// the public process (share-run.ts) has no way to the library.
+import { randomBytes, randomInt } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { type DB, now, tx } from './db.ts';
+import { type Frozen, type RunRow, type TestRow, openShareDb } from './share-db.ts';
+import { hashPassword, makePassword, nameKey } from './share-access.ts';
+import { type ItemScore, MEDIA, NOT_SHAREABLE, RIGHT, SHARE_LIMITS, SharedRuns, permutation } from './share-run.ts';
 import type { Questions, Question } from './questions.ts';
 import type { PracticeSets } from './practice.ts';
 import type { Study } from './study.ts';
-import { RESPONSES, autoGrade, publicPrompt, publicSpec, revealAnswer, QTYPES, type GradeResult, type QType } from './qtypes.ts';
-import { mixSeed, rng } from './expr.ts';
+import { publicPrompt, type QType } from './qtypes.ts';
+import { rng } from './expr.ts';
 import { links } from './links.ts';
+import { mediaDir } from './media.ts';
 
-/**
- * Left out of shared tests. code and sql would run strangers' programs on the server; short_answer, flashcard and
- * speaking need someone to grade them; a dictation has to send its text to the browser to be spoken.
- */
-export const NOT_SHAREABLE: Partial<Record<QType, string>> = {
-  code: 'would run other people\'s code on this server',
-  sql: 'would run other people\'s queries on this server',
-  short_answer: 'needs someone to grade it',
-  speaking: 'needs someone to grade it',
-  flashcard: 'is rated by the person themselves',
-  dictation: 'its text has to be sent to the browser to be spoken',
-};
-export const SHAREABLE_TYPES = QTYPES.filter((t) => !NOT_SHAREABLE[t]);
-
-export const SHARE_LIMITS = { questions: 200, runs: 500, name: 40, text: 5000, graceMs: 15_000, untimedMs: 7 * 864e5 } as const;
 const DAY = 864e5;
 
 const AnswersWhen = z.enum(['after', 'closed', 'never']);
 const settings = {
-  title: z.string().trim().min(1).max(120).describe('Shown to everyone who opens the link'),
+  title: z.string().trim().min(1).max(120).describe('Shown to everyone who gets in, and the test name they have to give'),
   intro: z.string().trim().max(2000).describe('Instructions shown before the start (markdown)'),
   time_limit_s: z.number().int().min(30).max(6 * 3600).describe('Countdown per person; the server enforces it'),
   attempts: z.number().int().min(0).max(100).describe('Tries per person (default 1; 0 = unlimited)'),
@@ -62,142 +49,34 @@ export const SharedTestPatch = z.object({
   attempts: settings.attempts.optional(),
   answers: settings.answers.optional(),
   expires_in_days: z.number().min(0.01).max(365).nullable().optional().describe('Counted from now; null = never'),
-  closed: z.boolean().optional().describe('true: nobody new can start; false: open again'),
+  closed: z.boolean().optional().describe('true: nobody new can start; false: open again, with the same password'),
 }).strict();
-
-interface Frozen { qid: number; type: QType; prompt: string; spec: any; explanation: string | null; topic: string; difficulty: number }
-interface TestRow {
-  id: number; token: string; title: string; intro: string | null; practice_set_id: number | null; items: string; time_limit_s: number | null;
-  answers: z.infer<typeof AnswersWhen>; attempts: number; shuffle: number; created_by: string; created_at: number; expires_at: number | null; closed_at: number | null;
-}
-interface RunRow {
-  id: number; test_id: number; key_hash: string; name: string; person_hash: string; started_at: number; deadline: number;
-  submitted_at: number | null; seed: number; answers: string; score: number | null; results: string | null;
-}
-interface ItemScore { score: number; answered: boolean }
-
-/** An error the taker should read. */
-export class ShareError extends Error {
-  status: 400 | 403 | 404 | 409;
-  code: string;
-  constructor(status: 400 | 403 | 404 | 409, code: string, message: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-// ---------------------------------------------------------------- Scrambling
-
-/** shown[i] = original[p[i]]; null = shown as it is; an array of these for the parts of a multi_part question. */
-export type Scramble = number[] | null | { parts: Scramble[] };
-
-function permutation(n: number, rand: () => number): number[] {
-  const a = [...Array(n).keys()];
-  for (let i = n - 1; i > 0; i--) {
-    const j = Math.floor(rand() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-}
-
-/** The field of the public view whose order would give something away. */
-const SCRAMBLED: Partial<Record<QType, string>> = { mcq_single: 'options', mcq_multi: 'options', matching: 'rights', image_label: 'rights', ordering: 'items', categorize: 'items', parsons: 'pool' };
-
-export function scrambleFor(type: QType, view: any, rand: () => number): Scramble {
-  if (type === 'multi_part') return { parts: view.parts.map((p: any) => scrambleFor(p.type, p.spec, rand)) };
-  const field = SCRAMBLED[type];
-  if (!field || ((type === 'mcq_single' || type === 'mcq_multi') && view.shuffle === false)) return null;
-  const p = permutation(view[field].length, rand);
-  // Never start solved: an ordering left untouched counts as blank, so nobody should have to leave it as it is.
-  return type === 'ordering' && p.every((v, i) => v === i) ? [...p.slice(1), p[0]] : p;
-}
-
-/** `seen` tells the page the order to show; the same field in the review keeps the order the person answered in. */
-function applyScramble(type: QType, view: any, s: Scramble): any {
-  if (s === null) return view;
-  if (!Array.isArray(s)) return { ...view, parts: view.parts.map((p: any, i: number) => ({ ...p, spec: applyScramble(p.type, p.spec, s.parts[i]) })) };
-  const field = SCRAMBLED[type]!;
-  return { ...view, [field]: s.map((i) => view[field][i]), seen: s.map((_, i) => i) };
-}
-function reviewView(type: QType, view: any, s: Scramble): any {
-  if (s === null) return view;
-  if (!Array.isArray(s)) return { ...view, parts: view.parts.map((p: any, i: number) => ({ ...p, spec: reviewView(p.type, p.spec, s.parts[i]) })) };
-  return { ...view, seen: s };
-}
-
-/** A response given against the scrambled view, in terms of the original question. */
-export function unscramble(type: QType, r: any, s: Scramble): any {
-  if (!Array.isArray(s)) return r; // shown as it is (the parts of a multi_part answer are translated one by one)
-  const at = (v: unknown) => (Number.isInteger(v) ? s[v as number] ?? -1 : -1);
-  switch (type) {
-    case 'mcq_single': return { ...r, choice: r.choice === null ? null : at(r.choice) };
-    case 'mcq_multi': return { ...r, choices: r.choices.map(at) };
-    case 'matching':
-    case 'image_label': return { ...r, map: r.map.map((v: number | null) => (v === null ? null : at(v))) };
-    case 'ordering':
-    case 'parsons': return { ...r, order: r.order.map(at) };
-    case 'categorize': {
-      const map: (number | null)[] = s.map(() => null);
-      s.forEach((orig, i) => { map[orig] = r.map[i] ?? null; });
-      return { ...r, map };
-    }
-    default: return r;
-  }
-}
-
-/** Everything that depends on who is taking the test, derived from the run's seed. */
-function personal(it: Frozen, index: number, runSeed: number) {
-  const seed = mixSeed(runSeed, index + 1);
-  const view = publicSpec(it.type, it.spec, seed, it.prompt);
-  const s = scrambleFor(it.type, view, rng(mixSeed(seed, 77)));
-  // The seed is what the numbers were made from; the browser has no use for it and the server keeps its own.
-  const shown = 'seed' in view ? { ...view, seed: 0 } : view;
-  return { seed, scramble: s, view: shown, prompt: publicPrompt(it.type, it.prompt, it.spec, seed) };
-}
-
-/** A stored answer in original terms, or null when it was left blank or makes no sense. */
-function readAnswer(it: Frozen, raw: unknown, p: ReturnType<typeof personal>): any {
-  if (raw === null || typeof raw !== 'object') return null;
-  const withSeed = it.type === 'parametric' || it.type === 'drill' ? { ...raw, seed: p.seed } : raw;
-  const parsed = RESPONSES[it.type].safeParse(withSeed);
-  if (!parsed.success) return null;
-  if (it.type !== 'multi_part') return unscramble(it.type, parsed.data, p.scramble);
-  // Parts are validated one by one: a malformed part is a blank part.
-  const parts = it.spec.parts.map((x: any, i: number) => {
-    const r = RESPONSES[x.type as QType].safeParse((parsed.data as any).parts[i]);
-    return r.success ? unscramble(x.type, r.data, (p.scramble as { parts: Scramble[] }).parts[i]) : null;
-  });
-  return { parts };
-}
-
-// ---------------------------------------------------------------- Helpers
-
-const sha = (s: string) => createHash('sha256').update(s).digest('hex');
-const cleanName = (s: unknown) => String(s ?? '').normalize('NFKC').replace(/\p{C}/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, SHARE_LIMITS.name).trim();
-const nameKey = (s: string) => s.toLowerCase();
-const RIGHT = 0.8; // the same line the exam review draws between right and wrong
-
-function tooLong(v: unknown): boolean {
-  if (typeof v === 'string') return v.length > SHARE_LIMITS.text;
-  return v !== null && typeof v === 'object' ? Object.values(v).some(tooLong) : false;
-}
-
-const MEDIA = /(?<![\w.:-])\/media\/([a-f0-9]{32}\.[a-z]+)/g;
+/** What an agent may change. Only the owner opens a test to other people. */
+export const AgentTestPatch = SharedTestPatch.extend({ closed: z.literal(true).optional().describe('true: nobody new can start') }).strict();
 
 export class Shares {
   db: DB;
+  /** File of the shared tests' own database; opened on first use, so trouble with it stays on the sharing pages. */
+  path: string;
   questions: Questions;
   study: Study;
   practice: PracticeSets;
-  constructor(db: DB, questions: Questions, study: Study, practice: PracticeSets) {
+  private opened: SharedRuns | null = null;
+  constructor(db: DB, path: string, questions: Questions, study: Study, practice: PracticeSets) {
     this.db = db;
+    this.path = path;
     this.questions = questions;
     this.study = study;
     this.practice = practice;
   }
 
-  // ======================================================================== Owner side
+  get runs(): SharedRuns { return (this.opened ??= new SharedRuns(openShareDb(this.path))); }
+  /** The shared tests' database. this.db is the library. */
+  get sdb(): DB { return this.runs.db; }
+  close() {
+    this.opened?.db.close();
+    this.opened = null;
+  }
 
   /** Which questions a shared test would get, and what is left out and why. Saves nothing. */
   preview(raw: unknown) {
@@ -236,35 +115,63 @@ export class Shares {
     });
   }
 
+  /** Makes a draft. Nobody can get in until the owner opens it, which is when it gets its password. */
   create(raw: unknown, actor = 'user') {
-    if (!links.sharedTest('x')) throw new Error('Sharing cannot be used yet: this server has no public address for shared tests (SOCRATES_SHARE_PORT and SOCRATES_SHARE_ORIGIN).');
+    if (!links.sharedTest('x')) throw new Error('Sharing cannot be used yet: this server has no public address for shared tests (SOCRATES_SHARE_ORIGIN).');
     const input = SharedTestInput.parse(raw);
     const { set, picked, leftOut, missing } = this.select(input);
     if (!picked.length) throw new Error(leftOut.length ? 'None of these questions can be shared: invalid selection. Code, SQL, written, spoken, dictation and flashcard questions are left out.' : 'No questions found for this test.');
     if (missing.length) throw new Error(`Question ids not found, or not active: ${missing.slice(0, 20).join(', ')}`);
     const title = input.title ?? set?.name;
     if (!title) throw new Error('A title must be given.');
+    checkTitle(title);
     const limit = input.time_limit_s === undefined ? set?.time_limit_s ?? null : input.time_limit_s;
     const days = input.expires_in_days === undefined ? 30 : input.expires_in_days;
     const t = now();
-    const info = this.db
-      .prepare(`INSERT INTO shared_tests(token, title, intro, practice_set_id, items, time_limit_s, answers, attempts, shuffle, created_by, created_at, expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(randomBytes(18).toString('base64url'), title, input.intro || null, set?.id ?? null, JSON.stringify(this.freeze(picked)), limit, input.answers ?? 'after', input.attempts ?? 1, input.shuffle === false ? 0 : 1, actor, t, days === null ? null : Math.round(t + days * DAY));
-    return { ...this.get(Number(info.lastInsertRowid)), left_out: leftOut };
+    const frozen = JSON.stringify(this.freeze(picked));
+    const id = tx(this.sdb, () => {
+      const info = this.sdb
+        .prepare(`INSERT INTO shared_tests(token, media_key, title, intro, practice_set_id, items, time_limit_s, answers, attempts, shuffle, created_by, created_at, expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(randomBytes(18).toString('base64url'), randomBytes(18).toString('base64url'), title, input.intro || null, set?.id ?? null, frozen, limit, input.answers ?? 'after', input.attempts ?? 1, input.shuffle === false ? 0 : 1, actor, t, days === null ? null : Math.round(t + days * DAY));
+      this.copyMedia(Number(info.lastInsertRowid), frozen + (input.intro ?? ''));
+      return Number(info.lastInsertRowid);
+    });
+    return { ...this.get(id), left_out: leftOut };
+  }
+
+  /** The public process cannot read the library's images, so a test carries its own copies. */
+  private copyMedia(id: number, text: string) {
+    for (const file of new Set([...text.matchAll(MEDIA)].map((m) => m[1]))) {
+      const from = join(mediaDir(), file);
+      if (existsSync(from)) this.sdb.prepare('INSERT OR IGNORE INTO shared_media(test_id, file, data) VALUES(?,?,?)').run(id, file, readFileSync(from));
+    }
+  }
+
+  /**
+   * Opens a draft to people, or gives an open test a new password. This is the only time the password can be read.
+   * People in the middle of the test carry on.
+   */
+  newPassword(id: number) {
+    const r = this.row(id);
+    const password = makePassword();
+    // A draft's days start counting when it is opened.
+    const expires = r.pass_hash === null && r.expires_at !== null ? now() + r.expires_at - r.created_at : r.expires_at;
+    this.sdb.prepare('UPDATE shared_tests SET pass_hash = ?, expires_at = ? WHERE id = ?').run(hashPassword(password), expires, id);
+    return { test: this.get(id), password };
   }
 
   private row(id: number): TestRow {
-    const r = this.db.prepare('SELECT * FROM shared_tests WHERE id = ?').get(id) as TestRow | undefined;
+    const r = this.sdb.prepare('SELECT * FROM shared_tests WHERE id = ?').get(id) as TestRow | undefined;
     if (!r) throw new Error(`Shared test ${id} not found.`);
     return r;
   }
 
   private describe(r: TestRow) {
-    this.settle(r);
+    this.runs.settle(r);
     const items = JSON.parse(r.items) as Frozen[];
-    const s = this.db.prepare('SELECT COUNT(*) started, COUNT(submitted_at) finished, AVG(score) average FROM shared_runs WHERE test_id = ?').get(r.id) as { started: number; finished: number; average: number | null };
+    const s = this.sdb.prepare('SELECT COUNT(*) started, COUNT(submitted_at) finished, AVG(score) average FROM shared_runs WHERE test_id = ?').get(r.id) as { started: number; finished: number; average: number | null };
     return {
-      id: r.id, title: r.title, intro: r.intro, url: links.sharedTest(r.token) ?? null, status: this.status(r), questions: items.length, time_limit_s: r.time_limit_s,
+      id: r.id, title: r.title, intro: r.intro, url: r.pass_hash === null ? null : links.sharedTest(r.token) ?? null, page: links.sharedTestPage(r.id), status: this.runs.status(r), questions: items.length, time_limit_s: r.time_limit_s,
       attempts: r.attempts, answers: r.answers, shuffle: !!r.shuffle, practice_set_id: r.practice_set_id, created_by: r.created_by, created_at: r.created_at, expires_at: r.expires_at, closed_at: r.closed_at,
       started: s.started, finished: s.finished, average: s.average === null ? null : +s.average.toFixed(3),
     };
@@ -273,15 +180,19 @@ export class Shares {
   get(id: number) { return this.describe(this.row(id)); }
 
   list() {
-    return (this.db.prepare('SELECT * FROM shared_tests ORDER BY id DESC').all() as unknown as TestRow[]).map((r) => this.describe(r));
+    if (!links.sharedTest('x') && this.path !== ':memory:' && !existsSync(this.path)) return []; // sharing was never used
+    return (this.sdb.prepare('SELECT * FROM shared_tests ORDER BY id DESC').all() as unknown as TestRow[]).map((r) => this.describe(r));
   }
 
-  update(id: number, raw: unknown) {
+  /** An agent may prepare a draft, but of a test that people can take it may only stop it. */
+  update(id: number, raw: unknown, by: 'owner' | 'agent' = 'owner') {
     const r = this.row(id);
-    const p = SharedTestPatch.parse(raw);
+    const p = (by === 'agent' ? AgentTestPatch : SharedTestPatch).parse(raw);
+    if (p.closed !== undefined && r.pass_hash === null) throw new Error('This test is a draft: it must be opened in the app first.');
+    if (by === 'agent' && r.pass_hash !== null && Object.keys(p).some((k) => k !== 'closed')) throw new Error(`This test is already out, so its settings must be changed by the user in the app: ${links.sharedTestPage(id)}`);
     const t = now();
     const set: Record<string, string | number | null> = {};
-    if (p.title !== undefined) set.title = p.title;
+    if (p.title !== undefined) { checkTitle(p.title); set.title = p.title; }
     if (p.intro !== undefined) set.intro = p.intro || null;
     if (p.time_limit_s !== undefined) set.time_limit_s = p.time_limit_s;
     if (p.attempts !== undefined) set.attempts = p.attempts;
@@ -289,20 +200,21 @@ export class Shares {
     if (p.expires_in_days !== undefined) set.expires_at = p.expires_in_days === null ? null : Math.round(t + p.expires_in_days * DAY);
     if (p.closed !== undefined) set.closed_at = p.closed ? r.closed_at ?? t : null;
     const keys = Object.keys(set);
-    if (keys.length) this.db.prepare(`UPDATE shared_tests SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => set[k]), id);
+    if (keys.length) this.sdb.prepare(`UPDATE shared_tests SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => set[k]), id);
+    if (p.intro) this.copyMedia(id, p.intro);
     return this.get(id);
   }
 
   /** Removes the test and everyone's results; the link stops working at once. */
   delete(id: number) {
     this.row(id);
-    this.db.prepare('DELETE FROM shared_tests WHERE id = ?').run(id);
+    this.sdb.prepare('DELETE FROM shared_tests WHERE id = ?').run(id);
     return { deleted: id };
   }
 
   /** Remove one person's run, e.g. to give them another try. */
   deleteRun(id: number, runId: number) {
-    if (!this.db.prepare('DELETE FROM shared_runs WHERE id = ? AND test_id = ?').run(runId, id).changes) throw new Error(`Run ${runId} not found.`);
+    if (!this.sdb.prepare('DELETE FROM shared_runs WHERE id = ? AND test_id = ?').run(runId, id).changes) throw new Error(`Run ${runId} not found.`);
     return { deleted: runId };
   }
 
@@ -310,7 +222,7 @@ export class Shares {
     const r = this.row(id);
     const test = this.describe(r);
     const items = JSON.parse(r.items) as Frozen[];
-    const rows = this.db.prepare('SELECT * FROM shared_runs WHERE test_id = ? ORDER BY submitted_at IS NULL, score DESC, submitted_at - started_at').all(id) as unknown as RunRow[];
+    const rows = this.sdb.prepare('SELECT * FROM shared_runs WHERE test_id = ? ORDER BY submitted_at IS NULL, score DESC, submitted_at - started_at').all(id) as unknown as RunRow[];
     const done = rows.filter((x) => x.submitted_at !== null).map((x) => JSON.parse(x.results!) as ItemScore[]);
     return {
       test,
@@ -328,168 +240,16 @@ export class Shares {
   /** One person's answers, for the owner. */
   runReview(id: number, runId: number) {
     const r = this.row(id);
-    this.settle(r);
-    const run = this.db.prepare('SELECT * FROM shared_runs WHERE id = ? AND test_id = ?').get(runId, id) as RunRow | undefined;
+    this.runs.settle(r);
+    const run = this.sdb.prepare('SELECT * FROM shared_runs WHERE id = ? AND test_id = ?').get(runId, id) as RunRow | undefined;
     if (!run) throw new Error(`Run ${runId} not found.`);
     if (run.submitted_at === null) throw new Error('This run is not finished yet, so it cannot be opened.');
-    return this.review(r, run, true);
-  }
-
-  // ======================================================================== Public side
-
-  private status(r: TestRow, at = now()): 'open' | 'closed' | 'expired' {
-    return r.closed_at !== null ? 'closed' : r.expires_at !== null && r.expires_at <= at ? 'expired' : 'open';
-  }
-
-  private byToken(token: string): TestRow {
-    const r = /^[\w-]{10,64}$/.test(token) ? (this.db.prepare('SELECT * FROM shared_tests WHERE token = ?').get(token) as TestRow | undefined) : undefined;
-    if (!r) throw new ShareError(404, 'not_found', 'This link does not work. It may have been removed.');
-    return r;
-  }
-
-  info(token: string) {
-    const r = this.byToken(token);
-    return { title: r.title, intro: r.intro === null ? null : scopeMedia(r.intro, token), status: this.status(r), questions: (JSON.parse(r.items) as Frozen[]).length, time_limit_s: r.time_limit_s, attempts: r.attempts, answers: r.answers, expires_at: r.expires_at };
-  }
-
-  /** Whether an uploaded image is part of this test; nothing else in the library is reachable. */
-  hasMedia(token: string, file: string): boolean {
-    const r = this.byToken(token);
-    return [...`${r.items}${r.intro ?? ''}`.matchAll(MEDIA)].some((m) => m[1] === file);
-  }
-
-  /** `person` is a random id the browser keeps, to hold people to their number of tries. */
-  start(token: string, input: { name?: unknown; person?: unknown }) {
-    const name = cleanName(input?.name);
-    if (!name) throw new ShareError(400, 'name', 'Enter your name.');
-    const person = String(input?.person ?? '');
-    if (!/^[\w-]{16,64}$/.test(person)) throw new ShareError(400, 'invalid', 'Reload the page and try again.');
-    return tx(this.db, () => {
-      const r = this.byToken(token);
-      const at = now();
-      const status = this.status(r, at);
-      if (status !== 'open') throw new ShareError(403, status, status === 'closed' ? 'This test is closed.' : 'This test has ended.');
-      const rows = this.db.prepare('SELECT name, person_hash FROM shared_runs WHERE test_id = ?').all(r.id) as { name: string; person_hash: string }[];
-      if (rows.length >= SHARE_LIMITS.runs) throw new ShareError(403, 'full', 'This test has reached the number of people it can take.');
-      const personHash = sha(`${r.id}:${person}`);
-      if (r.attempts > 0) {
-        if (rows.filter((x) => x.person_hash === personHash).length >= r.attempts) throw new ShareError(409, 'used', r.attempts === 1 ? 'You have already taken this test.' : `You have used all ${r.attempts} tries.`);
-        if (rows.filter((x) => nameKey(x.name) === nameKey(name)).length >= r.attempts) throw new ShareError(409, 'name_used', `Someone called ${name} has already taken this test. If that was not you, add a last name or initial.`);
-      }
-      const key = randomBytes(24).toString('base64url');
-      const deadline = r.time_limit_s ? at + r.time_limit_s * 1000 : Math.min(r.expires_at ?? Infinity, at + SHARE_LIMITS.untimedMs);
-      this.db.prepare('INSERT INTO shared_runs(test_id, key_hash, name, person_hash, started_at, deadline, seed) VALUES(?,?,?,?,?,?,?)').run(r.id, sha(key), name, personHash, at, deadline, randomInt(1, 2 ** 32 - 1));
-      return { key, ...this.run(token, key) };
-    });
-  }
-
-  private runRow(r: TestRow, key: string): RunRow {
-    const run = key ? (this.db.prepare('SELECT * FROM shared_runs WHERE key_hash = ? AND test_id = ?').get(sha(key), r.id) as RunRow | undefined) : undefined;
-    if (!run) throw new ShareError(404, 'no_run', 'This attempt was not found.');
-    return run;
-  }
-
-  /** The questions while taking the test, or the result once it is in. */
-  run(token: string, key: string) {
-    const r = this.byToken(token);
-    let run = this.runRow(r, key);
-    if (run.submitted_at === null && run.deadline + SHARE_LIMITS.graceMs < now()) { this.finish(r, run); run = this.runRow(r, key); }
-    if (run.submitted_at !== null) return scoped(this.review(r, run, false), token);
-    const items = JSON.parse(r.items) as Frozen[];
-    return scoped({
-      phase: 'taking' as const, title: r.title, name: run.name, now: now(), started_at: run.started_at, deadline: run.deadline, timed: r.time_limit_s !== null,
-      questions: this.order(r, items.length, run.seed).map((i) => {
-        const p = personal(items[i], i, run.seed);
-        return { id: i + 1, type: items[i].type, prompt: p.prompt, spec: applyScramble(items[i].type, p.view, p.scramble) };
-      }),
-      answers: JSON.parse(run.answers) as Record<string, unknown>,
-    }, token);
-  }
-
-  private order(r: TestRow, n: number, seed: number) {
-    return r.shuffle ? permutation(n, rng(mixSeed(seed, 0))) : [...Array(n).keys()];
-  }
-
-  /** Answers so far: {question id: response}. Replaces what was saved. Returns false once time is up. */
-  save(token: string, key: string, answers: unknown): boolean {
-    const r = this.byToken(token);
-    const run = this.runRow(r, key);
-    if (run.submitted_at !== null || run.deadline + SHARE_LIMITS.graceMs < now()) return false;
-    if (answers === null || typeof answers !== 'object' || Array.isArray(answers)) throw new ShareError(400, 'invalid', 'answers must be an object.');
-    const n = (JSON.parse(r.items) as Frozen[]).length;
-    const keep = Object.entries(answers).filter(([id, v]) => /^\d{1,3}$/.test(id) && Number(id) >= 1 && Number(id) <= n && v !== null && typeof v === 'object');
-    if (keep.some(([, v]) => tooLong(v))) throw new ShareError(400, 'invalid', `An answer is too long (at most ${SHARE_LIMITS.text} characters).`);
-    this.db.prepare('UPDATE shared_runs SET answers = ? WHERE id = ?').run(JSON.stringify(Object.fromEntries(keep)), run.id);
-    return true;
-  }
-
-  /** Grade the run. Answers that arrive after the deadline are ignored: the last saved ones count. */
-  submit(token: string, key: string, answers: unknown) {
-    return tx(this.db, () => {
-      if (answers !== undefined) this.save(token, key, answers);
-      const r = this.byToken(token);
-      const run = this.runRow(r, key);
-      if (run.submitted_at === null) this.finish(r, run);
-      return this.run(token, key);
-    });
-  }
-
-  private finish(r: TestRow, run: RunRow) {
-    const items = JSON.parse(r.items) as Frozen[];
-    const given = JSON.parse(run.answers) as Record<string, unknown>;
-    const results: ItemScore[] = items.map((it, i) => {
-      const resp = readAnswer(it, given[i + 1] ?? null, personal(it, i, run.seed));
-      return { score: resp ? safeGrade(it, resp).score : 0, answered: !!resp };
-    });
-    const score = results.reduce((s, x) => s + x.score, 0) / results.length;
-    this.db.prepare('UPDATE shared_runs SET submitted_at = ?, score = ?, results = ? WHERE id = ? AND submitted_at IS NULL').run(Math.min(now(), run.deadline), +score.toFixed(4), JSON.stringify(results), run.id);
-  }
-
-  /** Grade runs whose time ran out without a submit (the tab was closed). */
-  private settle(r: TestRow) {
-    const late = this.db.prepare('SELECT * FROM shared_runs WHERE test_id = ? AND submitted_at IS NULL AND deadline + ? < ?').all(r.id, SHARE_LIMITS.graceMs, now()) as unknown as RunRow[];
-    if (late.length) tx(this.db, () => late.forEach((x) => this.finish(r, x)));
-  }
-
-  /** 'closed' waits for the people still writing too, so nobody can be sent the answers mid-test. */
-  private answersOut(r: TestRow): boolean {
-    if (r.answers !== 'closed') return r.answers === 'after';
-    return this.status(r) !== 'open' && !this.db.prepare('SELECT 1 FROM shared_runs WHERE test_id = ? AND submitted_at IS NULL AND deadline + ? >= ?').get(r.id, SHARE_LIMITS.graceMs, now());
-  }
-
-  private review(r: TestRow, run: RunRow, owner: boolean) {
-    const items = JSON.parse(r.items) as Frozen[];
-    const results = JSON.parse(run.results!) as ItemScore[];
-    const given = JSON.parse(run.answers) as Record<string, unknown>;
-    const topics = new Map<string, { topic: string; of: number; right: number; score: number }>();
-    items.forEach((it, i) => {
-      const t = topics.get(it.topic) ?? { topic: it.topic, of: 0, right: 0, score: 0 };
-      t.of++; t.score += results[i].score; t.right += results[i].score >= RIGHT ? 1 : 0;
-      topics.set(it.topic, t);
-    });
-    const show = owner || this.answersOut(r);
-    return {
-      phase: 'done' as const, title: r.title, name: run.name, score: run.score!, right: results.filter((x) => x.score >= RIGHT).length, of: items.length, blank: results.filter((x) => !x.answered).length,
-      time_ms: run.submitted_at! - run.started_at, submitted_at: run.submitted_at!, answers: r.answers,
-      topics: [...topics.values()].map((t) => ({ ...t, score: +(t.score / t.of).toFixed(3) })),
-      questions: !show ? null : this.order(r, items.length, run.seed).map((i) => {
-        const it = items[i];
-        const p = personal(it, i, run.seed);
-        const resp = readAnswer(it, given[i + 1] ?? null, p);
-        const g = resp ? safeGrade(it, resp) : { score: 0, correct: false, detail: undefined };
-        return {
-          id: i + 1, type: it.type, prompt: p.prompt, spec: reviewView(it.type, p.view, p.scramble), response: resp,
-          result: { score: g.score, correct: g.correct, detail: g.detail, answer: revealAnswer(it.type, it.spec, it.prompt, p.seed), explanation: it.type === 'parametric' && it.explanation ? publicPrompt(it.type, it.explanation, it.spec, p.seed) : it.explanation, grade_status: 'auto' as const },
-        };
-      }),
-    };
+    return this.runs.review(r, run, true);
   }
 }
 
-/** A question that cannot be graded (it should not happen) is worth nothing rather than losing the whole run. */
-function safeGrade(it: Frozen, resp: any): GradeResult {
-  try { return autoGrade(it.type, it.spec, resp, it.prompt) ?? { score: 0, correct: false }; }
-  catch (e: any) { console.error(`[socrates] Shared question ${it.qid} could not be graded: ${e.message}`); return { score: 0, correct: false }; }
+function checkTitle(title: string) {
+  if (!nameKey(title)) throw new Error('The title must have a letter or a digit: people type it to get in.');
 }
 
 const countBy = (xs: string[]): Record<string, number> => { const o: Record<string, number> = {}; for (const x of xs) o[x] = (o[x] ?? 0) + 1; return o; };
@@ -514,7 +274,3 @@ function evenly(qs: Question[], n: number): Question[] {
   }
   return [...out, ...spare.slice(0, n - out.length)];
 }
-
-/** Uploaded images are reached through the test's own address. */
-const scopeMedia = (s: string, token: string) => s.replace(MEDIA, `/api/shared/${token}/media/$1`);
-const scoped = <T>(v: T, token: string): T => JSON.parse(scopeMedia(JSON.stringify(v), token));

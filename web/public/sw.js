@@ -1,8 +1,8 @@
 // Socrates service worker: installable app, instant loads, and a read-only fallback when the
 // server can't be reached. Hashed assets and media are cache-first (their names change when
 // their content does); pages and API reads go to the network first.
-const VERSION = 'socrates-v1';
-const SHELL = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png'];
+const VERSION = 'socrates-v2';
+const SHELL = ['/', '/theme.js', '/manifest.webmanifest', '/icon.svg', '/icon-192.png'];
 // API reads kept for the offline fallback: small, and enough to show where you stand.
 const API_CACHE = new Set(['/api/home', '/api/tags', '/api/meta', '/api/settings', '/api/recommendations', '/api/presets']);
 
@@ -28,7 +28,7 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET' || url.origin !== location.origin) return;
   if (url.pathname.startsWith('/mcp') || url.pathname.startsWith('/api/export')) return;
 
-  if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/media/')) {
+  if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/media/') || url.pathname === '/theme.js') {
     e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => (put(req, res.clone()), res))));
     return;
   }

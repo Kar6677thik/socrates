@@ -1,14 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Link } from 'wouter';
 import { api, invalidate, useApi, TYPE_LABELS, type QType } from '../lib/api';
 import { Button, CopyBox, Field, Modal, Segmented, toast, useDebounced } from './ui';
 import { TagInput } from './TagInput';
 
 export interface SharedTest {
-  id: number; title: string; intro: string | null; url: string | null; status: 'open' | 'closed' | 'expired'; questions: number; time_limit_s: number | null;
-  attempts: number; answers: 'after' | 'closed' | 'never'; shuffle: boolean; practice_set_id: number | null; created_at: number; expires_at: number | null; closed_at: number | null;
+  id: number; title: string; intro: string | null; url: string | null; status: 'draft' | 'open' | 'closed' | 'expired'; questions: number; time_limit_s: number | null;
+  attempts: number; answers: 'after' | 'closed' | 'never'; shuffle: boolean; practice_set_id: number | null; created_by: string; created_at: number; expires_at: number | null; closed_at: number | null;
   started: number; finished: number; average: number | null;
 }
+/** The password exists in readable form only in this answer. */
+export interface Opened { test: SharedTest; password: string }
 interface Preview { questions: number; available: number; left_out: { type: QType; count: number }[]; not_found?: number[]; topics: Record<string, number> }
 
 export const NOT_SET_UP = 'Sharing needs a public address for shared tests, which this server does not have yet. See "Shared tests" in docs/DEPLOY.md.';
@@ -16,6 +18,24 @@ export const NOT_SET_UP = 'Sharing needs a public address for shared tests, whic
 const TRIES = [{ value: '1', label: '1' }, { value: '2', label: '2' }, { value: '3', label: '3' }, { value: '0', label: 'Unlimited' }];
 const ANSWERS = [{ value: 'after' as const, label: 'After they submit' }, { value: 'closed' as const, label: 'Once closed' }, { value: 'never' as const, label: 'Never' }];
 const EXPIRY = [{ value: '7', label: '7 days' }, { value: '30', label: '30 days' }, { value: '90', label: '90 days' }, { value: '', label: 'Never' }];
+
+/** Everything to send, shown once: the server keeps only a hash of the password. */
+export function PasswordDialog({ test, password, onClose, children }: Opened & { onClose: () => void; children?: ReactNode }) {
+  const copyAll = () => navigator.clipboard.writeText(`${test.url}\nTest name: ${test.title}\nPassword: ${password}`).then(() => toast('Copied', 'good'), () => toast('It could not be copied. Select the text instead.', 'bad'));
+  const Row = ({ label, text }: { label: string; text: string }) => <div><div className="text-[12.5px] font-medium text-muted mb-1.5">{label}</div><CopyBox text={text} /></div>;
+  return (
+    <Modal open onClose={onClose} title="Ready to share">
+      <p className="text-muted mb-4">People need all three to take the test. Copy the password now: it is not shown again, but you can make a new one.</p>
+      <div className="space-y-3"><Row label="Link" text={test.url!} /><Row label="Test name" text={test.title} /><Row label="Password" text={password} /></div>
+      {test.status !== 'open' && <p className="mt-4 text-[12.5px] text-warn">{test.status === 'closed' ? 'The test is still closed. Open it again when people should start.' : 'The test has expired. Edit it to give the link more time.'}</p>}
+      <div className="flex justify-end gap-2 mt-5">
+        {children}
+        <Button onClick={onClose}>Done</Button>
+        <Button variant="primary" onClick={copyAll}>Copy all</Button>
+      </div>
+    </Modal>
+  );
+}
 
 type Source = 'set' | 'tags' | 'ids';
 
@@ -34,7 +54,7 @@ export function ShareDialog({ set, test, parseIds, onClose }: { set?: { id: numb
   const [ids, setIds] = useState('');
   const [count, setCount] = useState('');
   const [busy, setBusy] = useState(false);
-  const [made, setMade] = useState<SharedTest | null>(null);
+  const [made, setMade] = useState<Opened | null>(null);
   const [preview, setPreview] = useState<Preview | string | null>(null);
   const { data: sets } = useApi<{ items: { id: number; name: string; group: string }[] }>(set || test ? null : '/practice-sets');
   const { data: shared } = useApi<{ enabled: boolean }>('/shared-tests');
@@ -66,21 +86,16 @@ export function ShareDialog({ set, test, parseIds, onClose }: { set?: { id: numb
     setBusy(true);
     try {
       if (test) { await api.patch(`/shared-tests/${test.id}`, { ...settings, intro: intro.trim() || null }); toast('Saved', 'good'); onClose(); }
-      else setMade(await api.post<SharedTest>('/shared-tests', { ...chosen, ...settings, intro: intro.trim() || undefined }));
+      else setMade(await api.post<Opened>('/shared-tests', { ...chosen, ...settings, intro: intro.trim() || undefined }));
       invalidate('/shared-tests');
     } catch (e: any) { toast(e.message, 'bad'); } finally { setBusy(false); }
   };
 
   if (made)
     return (
-      <Modal open onClose={onClose} title="Ready to share">
-        <p className="text-muted mb-4">Anyone with this link can take "{made.title}" without an account. Close it any time from Shared tests.</p>
-        <CopyBox text={made.url!} />
-        <div className="flex justify-end gap-2 mt-5">
-          <Link href={`/shared/${made.id}`} onClick={onClose} className="inline-flex items-center h-8 px-3 rounded-lg text-[13px] text-muted hover:text-text hover:bg-hover">Results page</Link>
-          <Button variant="primary" onClick={onClose}>Done</Button>
-        </div>
-      </Modal>
+      <PasswordDialog {...made} onClose={onClose}>
+        <Link href={`/shared/${made.test.id}`} onClick={onClose} className="inline-flex items-center h-8 px-3 rounded-lg text-[13px] text-muted hover:text-text hover:bg-hover">Results page</Link>
+      </PasswordDialog>
     );
 
   const leftOut = typeof preview === 'object' ? preview?.left_out ?? [] : [];
@@ -101,7 +116,7 @@ export function ShareDialog({ set, test, parseIds, onClose }: { set?: { id: numb
               {source === 'ids' && <input className="field h-8 font-mono" aria-label="Question ids" placeholder="2104-2133, 2140" value={ids} onChange={(e) => setIds(e.target.value)} />}
             </div>
           )}
-          <Field label="Title" hint="Everyone who opens the link sees this."><input className="field h-8" value={title} maxLength={120} onChange={(e) => setTitle(e.target.value)} placeholder="Quant mock 1" /></Field>
+          <Field label="Title" hint="Also the test name people type to get in."><input className="field h-8" value={title} maxLength={120} onChange={(e) => setTitle(e.target.value)} placeholder="Quant mock 1" /></Field>
           <Field label="Instructions"><textarea className="field" rows={2} maxLength={2000} value={intro} onChange={(e) => setIntro(e.target.value)} placeholder="Optional. Shown before the start." /></Field>
           <div className="grid grid-cols-2 gap-4 max-sm:grid-cols-1">
             {!test && <Field label="Questions"><input className="field h-8" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} placeholder={set || source === 'set' ? 'As in the set' : 'All (up to 200)'} /></Field>}
@@ -129,7 +144,7 @@ export function ShareDialog({ set, test, parseIds, onClose }: { set?: { id: numb
           )}
           <div className="flex justify-end gap-2 pt-1">
             <Button variant="ghost" onClick={onClose}>Cancel</Button>
-            <Button variant="primary" onClick={save} disabled={busy || !title.trim() || (!test && (!preview || typeof preview === 'string' || !preview.questions))}>{busy ? 'Saving…' : test ? 'Save' : 'Create link'}</Button>
+            <Button variant="primary" onClick={save} disabled={busy || !title.trim() || (!test && (!preview || typeof preview === 'string' || !preview.questions))}>{busy ? 'Saving…' : test ? 'Save' : 'Create test'}</Button>
           </div>
         </div>
       )}

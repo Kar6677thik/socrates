@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-# Socrates: one Node process serving the UI + API (:8080, tailnet) and OAuth MCP (:8081, public via the tunnel).
+# Socrates: one Node process serving the UI + API (:8080, tailnet) and OAuth MCP (:8081, public via the tunnel). The same
+# image also runs the public share server (:8082) as a pod of its own, with the command in deploy/socrates.yaml.
 # Everything it needs at runtime is in the image (built UI, embedding model), so the pod needs no network egress.
 # Build from the repository root on an x64 machine:
 #   docker build --platform linux/amd64 -t ghcr.io/kar6677thik/socrates:candidate .
@@ -43,7 +44,7 @@ COPY --from=model --chown=root:root /models/ /models/
 COPY --chown=root:root package.json ./
 COPY --chown=root:root src/ src/
 # The volume mount point. Kubernetes sets ownership with fsGroup; this covers plain `docker run -v`.
-RUN mkdir /data && chown 1654:1654 /data
+RUN mkdir /data /share && chown 1654:1654 /data /share
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=8080 \

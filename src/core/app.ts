@@ -7,6 +7,7 @@ import { Stats } from './stats.ts';
 import { Rewards } from './rewards.ts';
 import { PracticeSets } from './practice.ts';
 import { Shares } from './share.ts';
+import { shareDbPath } from './share-db.ts';
 import { loadHistory, countReviews, currentWeights, validWeights, DEFAULT_WEIGHTS, MIN_REVIEWS } from './optimize.ts';
 
 export type Undo =
@@ -43,7 +44,7 @@ export class App {
     this.stats = new Stats(this.db, this.tags);
     this.rewards = new Rewards(this.db);
     this.practice = new PracticeSets(this.db, this.tags, this.study);
-    this.shares = new Shares(this.db, this.questions, this.study, this.practice);
+    this.shares = new Shares(this.db, shareDbPath(path), this.questions, this.study, this.practice);
     try { backupIfDue(this.db, path); } catch { /* another process may hold the file; next run will retry */ }
   }
 
@@ -94,11 +95,13 @@ export class App {
         detail = { deleted: gone };
         break;
       }
-      // Closed rather than deleted: people may have taken it already, and their results stay.
+      // A draft goes. One the owner has opened is only closed: people may have taken it already, and their results stay.
       case 'close_shared_tests': {
-        const open = u.ids.filter((id) => this.db.prepare('SELECT 1 FROM shared_tests WHERE id = ?').get(id));
-        for (const id of open) this.shares.update(id, { closed: true });
-        detail = { closed: open };
+        const found = this.shares.list().filter((t) => u.ids.includes(t.id));
+        const [drafts, out] = [found.filter((t) => t.status === 'draft'), found.filter((t) => t.status !== 'draft')];
+        for (const t of drafts) this.shares.delete(t.id);
+        for (const t of out) this.shares.update(t.id, { closed: true });
+        detail = { deleted: drafts.map((t) => t.id), closed: out.map((t) => t.id) };
         break;
       }
     }
