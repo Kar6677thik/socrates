@@ -12,7 +12,7 @@ import { ShareError, SharedRuns } from '../core/share-run.ts';
 import { Tries } from '../core/share-access.ts';
 import { mimeFor } from '../core/media.ts';
 import type { ShareConfig } from './config.ts';
-import { DIST, health, peer, rateLimiter, securityHeaders, viaHttps } from './common.ts';
+import { DIST, health, keepForever, peer, rateLimiter, securityHeaders, viaHttps } from './common.ts';
 
 /** Per address (generous: a whole class can share one) and per attempt (answers are saved every few seconds). */
 export const SHARE_RATES = { burst: 600, perMinute: 1500, enterBurst: 120, enterPerMinute: 60, runBurst: 30, runPerMinute: 60 } as const;
@@ -76,7 +76,7 @@ export function shareServer(db: DB, cfg: ShareConfig, tries: { visitor: number; 
   });
   if (existsSync(DIST)) {
     const staticRoot = relative(process.cwd(), DIST).replace(/\\/g, '/') || '.';
-    root.use('/assets/*', serveStatic({ root: staticRoot, onFound: (_p, c) => { c.header('Cache-Control', 'public, max-age=31536000, immutable'); } }));
+    root.use('/assets/*', keepForever, serveStatic({ root: staticRoot }));
     root.get('/icon.svg', serveStatic({ root: staticRoot }));
   }
   root.use('*', async (c, next) => {

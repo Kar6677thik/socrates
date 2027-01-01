@@ -1,7 +1,7 @@
 import { QueryClient, useQuery } from '@tanstack/react-query';
 
 export const qc = new QueryClient({
-  defaultOptions: { queries: { staleTime: 15_000, refetchOnWindowFocus: true, retry: 1 } },
+  defaultOptions: { queries: { staleTime: 15_000, refetchOnWindowFocus: true, retry: 1, networkMode: 'always' } },
 });
 
 export class ApiError extends Error {

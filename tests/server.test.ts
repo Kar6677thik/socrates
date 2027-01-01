@@ -1,7 +1,7 @@
 process.env.SOCRATES_EMBEDDINGS ??= 'off';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { generateKeyPair, exportJWK, SignJWT, type CryptoKey } from 'jose';
@@ -9,6 +9,7 @@ import { App } from '../src/core/app.ts';
 import { loadConfig } from '../src/server/config.ts';
 import { Owner, makeVerifier, toBase32, totpCode, totpStep, parseVerifier, verifyPassword } from '../src/server/owner.ts';
 import { tokenVerifier, loadJwks } from '../src/server/oauth.ts';
+import { DIST } from '../src/server/common.ts';
 import { createServers, rateLimiter, MCP_LIMITS } from '../src/server/http.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'socrates-server-test-'));
@@ -342,4 +343,21 @@ test('MCP limits: Hub bursts fit, budgets per owner + delegating party, anonymou
   assert.equal((await send(null, init, '10.42.0.99')).status, 401, 'another address has its own allowance');
   assert.equal((await send(hub, rpc('tools/list'), '10.42.0.1')).status, 429, 'the Hub budget is still spent');
   assert.equal((await send(await token({ act: { sub: 'someone' } }), rpc('tools/list'), '10.42.0.1')).status, 200, 'valid tokens are not held back by the anonymous limit');
+});
+
+test('ui files: browsers check for a new version, and a script of an earlier version is a 404', { skip: !existsSync(join(DIST, 'index.html')) && 'the UI is not built' }, async () => {
+  const { ui } = deployed();
+  for (const path of ['/', '/analytics', '/library/12', '/sw.js', '/theme.js', '/manifest.webmanifest']) {
+    const r = await ui(path);
+    assert.equal(r.status, 200, path);
+    assert.equal(r.headers.get('cache-control'), 'no-cache', path);
+  }
+  const script = /\/assets\/[^"]+\.js/.exec(await (await ui('/')).text())![0];
+  const now = await ui(script);
+  assert.equal(now.status, 200);
+  assert.match(now.headers.get('cache-control')!, /immutable/);
+  const gone = await ui('/assets/Analytics-gone.js');
+  assert.equal(gone.status, 404, 'never the start page in place of a script');
+  assert.doesNotMatch(gone.headers.get('content-type')!, /html/);
+  assert.doesNotMatch(gone.headers.get('cache-control') ?? '', /immutable/);
 });

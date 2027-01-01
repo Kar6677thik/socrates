@@ -1,4 +1,4 @@
-import { StrictMode, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { StrictMode, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Route, Switch, Link, useLocation } from 'wouter';
@@ -7,25 +7,26 @@ import { api, qc, useApi, type Home, type Session } from './lib/api';
 import { isTyping } from './lib/keys';
 import { Toaster, Kbd, Modal } from './components/ui';
 import { Palette } from './components/Palette';
+import { Boundary, Waiting, page } from './components/Recover';
 import HomePage from './pages/Home';
 import StudyPage from './pages/Study';
 import SignIn from './pages/SignIn';
 
-const Library = lazy(() => import('./pages/Library'));
-const Editor = lazy(() => import('./pages/Editor'));
-const Review = lazy(() => import('./pages/Review'));
-const Grades = lazy(() => import('./pages/Grades'));
-const Tags = lazy(() => import('./pages/Tags'));
-const Activity = lazy(() => import('./pages/Activity'));
-const Settings = lazy(() => import('./pages/Settings'));
-const Analytics = lazy(() => import('./pages/Analytics'));
-const Import = lazy(() => import('./pages/Import'));
-const StartSession = lazy(() => import('./pages/StartSession'));
-const PracticeSets = lazy(() => import('./pages/PracticeSets'));
-const SharedTests = lazy(() => import('./pages/SharedTests'));
-const SharedTestPage = lazy(() => import('./pages/SharedTests').then((m) => ({ default: m.SharedTestPage })));
-const SharedRunPage = lazy(() => import('./pages/SharedTests').then((m) => ({ default: m.SharedRunPage })));
-const StartPractice = lazy(() => import('./pages/StartPractice'));
+const Library = page(() => import('./pages/Library'));
+const Editor = page(() => import('./pages/Editor'));
+const Review = page(() => import('./pages/Review'));
+const Grades = page(() => import('./pages/Grades'));
+const Tags = page(() => import('./pages/Tags'));
+const Activity = page(() => import('./pages/Activity'));
+const Settings = page(() => import('./pages/Settings'));
+const Analytics = page(() => import('./pages/Analytics'));
+const Import = page(() => import('./pages/Import'));
+const StartSession = page(() => import('./pages/StartSession'));
+const PracticeSets = page(() => import('./pages/PracticeSets'));
+const SharedTests = page(() => import('./pages/SharedTests'));
+const SharedTestPage = page(() => import('./pages/SharedTests').then((m) => ({ default: m.SharedTestPage })));
+const SharedRunPage = page(() => import('./pages/SharedTests').then((m) => ({ default: m.SharedRunPage })));
+const StartPractice = page(() => import('./pages/StartPractice'));
 
 const NAV: { href: string; label: string; key: string; badge?: (h: Home) => number }[] = [
   { href: '/', label: 'Home', key: 'h' },
@@ -169,15 +170,16 @@ function Shell({ children }: { children: ReactNode }) {
 /** Deployed instances need the owner signed in; locally loginRequired is false and this renders straight through. */
 function App() {
   const { data: session, isError } = useApi<Session>('/session');
-  if (!session && !isError) return null;
+  if (!session && !isError) return <Waiting>Still connecting to Socrates. If this stays, check your connection (is Tailscale on?) and refresh.</Waiting>;
   if (session?.loginRequired && !session.signedIn) return <SignIn />;
   return <Routes />;
 }
 
 function Routes() {
+  const [loc] = useLocation();
   return (
     <Shell>
-      <Suspense fallback={null}>
+      <Boundary at={loc}><Suspense fallback={<Waiting>Loading…</Waiting>}>
         <Switch>
           <Route path="/" component={HomePage} />
           <Route path="/study">{() => <StudyPage />}</Route>
@@ -200,7 +202,7 @@ function Routes() {
           <Route path="/import" component={Import} />
           <Route><div className="text-muted">Not found.</div></Route>
         </Switch>
-      </Suspense>
+      </Suspense></Boundary>
     </Shell>
   );
 }
@@ -213,7 +215,7 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={qc}>
-      <App />
+      <Boundary><App /></Boundary>
       <Toaster />
     </QueryClientProvider>
   </StrictMode>,

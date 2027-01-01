@@ -4,7 +4,7 @@ process.env.SOCRATES_EMBEDDINGS ??= 'off';
 process.env.SOCRATES_SHARE_ORIGIN = 'https://tests.example.com';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -19,6 +19,7 @@ import { drillItems } from '../src/core/drills.ts';
 import { mixSeed } from '../src/core/expr.ts';
 import { buildMcpServer } from '../src/mcp/server.ts';
 import { checkConfined, loadConfig, loadShareConfig } from '../src/server/config.ts';
+import { DIST } from '../src/server/common.ts';
 import { createServers } from '../src/server/http.ts';
 import { WRONG_TRIES, shareServer, visitorOf } from '../src/server/share.ts';
 import { renderMd } from '../web/src/lib/render-md.ts';
@@ -549,4 +550,16 @@ test('MCP: an agent prepares a draft but cannot open it, see a password or chang
   await reader.connect(d);
   const names = (await reader.listTools()).tools.map((x) => x.name);
   assert.ok(names.includes('get_shared_test_results') && !names.includes('create_shared_test') && !names.includes('update_shared_test'));
+});
+
+test('the public page\'s scripts are kept by browsers; a missing one is never kept', { skip: !existsSync(join(DIST, 'assets')) && 'the UI is not built' }, async () => {
+  const { app } = await bank(onDisk());
+  const { call } = listener(app);
+  const script = readdirSync(join(DIST, 'assets')).find((f) => /^share-.*\.js$/.test(f))!;
+  const r = await call(`/assets/${script}`);
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('cache-control')!, /immutable/);
+  const gone = await call('/assets/share-gone.js');
+  assert.equal(gone.status, 404);
+  assert.equal(gone.headers.get('cache-control'), 'no-store');
 });

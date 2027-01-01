@@ -1,12 +1,18 @@
 // What the owner's server and the public share server have in common. Keep the imports few: everything here is loaded
 // into the process that faces the internet.
-import type { Context, Hono } from 'hono';
+import type { Context, Hono, MiddlewareHandler } from 'hono';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DB } from '../core/db.ts';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const DIST = process.env.SOCRATES_UI_DIR ?? join(ROOT, 'web', 'dist');
+
+/** For built scripts and styles: their names change when their content does. (serveStatic's onFound runs too late to add a header.) */
+export const keepForever: MiddlewareHandler = async (c, next) => {
+  await next();
+  if (c.res.ok) c.header('Cache-Control', 'public, max-age=31536000, immutable');
+};
 
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 
