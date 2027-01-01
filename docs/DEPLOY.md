@@ -78,7 +78,7 @@ Socrates refuses to start if the file has no P-256 key or contains a private key
 ## 3. Apply
 
 ```bash
-kubectl get svc -A -o wide | grep '10.43.0.10'        # 10.43.0.105 and 10.43.0.107 must be free
+kubectl get svc -A -o wide | grep '10.43.0.1'         # 10.43.0.105 and 10.43.0.110 must be free
 TAILNET=$(tailscale status --json | sed -n 's/^ *"MagicDNSSuffix": "\([^.]*\)\..*/\1/p' | head -n1)
 sed "s/IMAGE_DIGEST/<digest from step 1>/; s/TAILNET_NAME/${TAILNET:?}/" deploy/socrates.yaml > /tmp/socrates.yaml
 grep -nE 'IMAGE_DIGEST|TAILNET_NAME' /tmp/socrates.yaml   # must print nothing
@@ -132,7 +132,7 @@ Optional. Without `SOCRATES_SHARE_ORIGIN` the Share button says sharing is not s
 ```yaml
 - hostname: tests.karthiksurkanti.in
   path: ^/(t/[\w-]+|assets/[\w.-]+|icon\.svg|api/shared/.+)$
-  service: http://10.43.0.107:8082
+  service: http://10.43.0.110:8082
 - hostname: tests.karthiksurkanti.in
   service: http_status:404
 ```
