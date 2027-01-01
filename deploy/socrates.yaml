@@ -2,8 +2,9 @@
 #   :8080 ui   UI + API + owner login. tailscale serve svc:socrates -> https://socrates.TAILNET_NAME.ts.net (tailnet only)
 #   :8081 mcp  /mcp (Orbit Identity OAuth) + /.well-known/oauth-protected-resource only. cloudflared ->
 #              https://socrates-mcp.karthiksurkanti.in (path-filtered to exactly those paths)
-#   :8082 share  shared tests for people without a login: /t/<token>, /assets, /api/shared/<token>. cloudflared ->
-#              https://tests.karthiksurkanti.in (path-filtered to exactly those paths)
+# Shared tests are a second pod, socrates-share, with a volume of its own: the only part people without a login reach.
+#   :8082 share  /t/<token>, /assets, /api/shared/<token>. cloudflared -> https://tests.karthiksurkanti.in
+#              (path-filtered to exactly those paths)
 # Value to replace before applying:
 #   IMAGE_DIGEST    the digest deploy/import-image.sh printed
 #   TAILNET_NAME    the tailnet name, without .ts.net (kept out of this public repo)
@@ -37,6 +38,18 @@ spec:
   storageClassName: local-path
   resources:
     requests: { storage: 2Gi }
+---
+# Only the shared tests and what people answered. Both pods mount it; they run on the same node (SQLite in WAL mode).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: socrates-share
+  namespace: socrates
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests: { storage: 1Gi }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -76,7 +89,6 @@ spec:
           ports:
             - { name: ui, containerPort: 8080 }
             - { name: mcp, containerPort: 8081 }
-            - { name: share, containerPort: 8082 }
           env:
             - { name: HOST, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }
@@ -105,8 +117,8 @@ spec:
             # Orbit Identity's owner subject (an identifier, not a secret).
             - { name: SOCRATES_OAUTH_ALLOWED_SUBJECTS, value: "7356e980-f25e-4c82-84f1-b00c5f9783f0" }
             - { name: SOCRATES_OAUTH_JWKS_FILE, value: /run/socrates/jwks/jwks.json }
-            # Shared tests: a listener and host name of their own, no login, nothing else served. Remove both to turn sharing off.
-            - { name: SOCRATES_SHARE_PORT, value: "8082" }
+            # Shared tests: this pod writes the tests into /share; the socrates-share pod below serves them.
+            - { name: SOCRATES_SHARE_DIR, value: /share }
             - { name: SOCRATES_SHARE_ORIGIN, value: "https://tests.karthiksurkanti.in" }
             # Study rewards (Hub M4): signed events to Hey Ann's intake, by ClusterIP (no DNS). The key's public half
             # is in Hey Ann's ConfigMap; kid is its RFC 7638 thumbprint, computed at startup.
@@ -128,6 +140,7 @@ spec:
             periodSeconds: 20
           volumeMounts:
             - { name: data, mountPath: /data }
+            - { name: share, mountPath: /share }
             - { name: owner, mountPath: /run/socrates/owner, readOnly: true }
             - { name: jwks, mountPath: /run/socrates/jwks, readOnly: true }
             - { name: rewards-key, mountPath: /run/socrates/rewards, readOnly: true }
@@ -135,6 +148,8 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim: { claimName: socrates-data }
+        - name: share
+          persistentVolumeClaim: { claimName: socrates-share }
         - name: owner
           secret: { secretName: socrates-owner, defaultMode: 0440 }
         - name: jwks
@@ -146,6 +161,73 @@ spec:
         # Database exports and Anki imports unpack here; disk-backed so they don't count against memory.
         - name: temporary
           emptyDir: { sizeLimit: 384Mi }
+---
+# The public part. It gets the shared tests' volume and nothing else: no library, no Secret or ConfigMap, no login, no
+# egress, no writable root. Node's permission model is a second layer on top (no child processes, workers or addons);
+# the process refuses to start without it, or with any of the owner's settings.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: socrates-share
+  namespace: socrates
+spec:
+  # One replica: the limits on wrong passwords are counted in memory.
+  replicas: 1
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 180
+  selector:
+    matchLabels: { app: socrates-share }
+  template:
+    metadata:
+      labels: { app: socrates-share }
+    spec:
+      serviceAccountName: socrates
+      automountServiceAccountToken: false
+      # Must stay false: injected SOCRATES_* service variables would count as the owner's settings.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1654
+        runAsGroup: 1654
+        fsGroup: 1654
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: share
+          image: ghcr.io/kar6677thik/socrates@sha256:IMAGE_DIGEST
+          imagePullPolicy: IfNotPresent
+          command: ["node", "--no-warnings", "--permission", "--allow-fs-read=/app", "--allow-fs-read=/share", "--allow-fs-write=/share", "src/server/share-main.ts"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          ports:
+            - { name: share, containerPort: 8082 }
+          env:
+            - { name: HOST, value: "0.0.0.0" }
+            - { name: SOCRATES_SHARE_PORT, value: "8082" }
+            - { name: SOCRATES_SHARE_ORIGIN, value: "https://tests.karthiksurkanti.in" }
+            - { name: SOCRATES_SHARE_DIR, value: /share }
+            - { name: SOCRATES_TRUSTED_PROXY, value: "10.42.0.1" }
+          resources:
+            requests: { cpu: 25m, memory: 96Mi, ephemeral-storage: 16Mi }
+            limits: { cpu: 500m, memory: 384Mi, ephemeral-storage: 64Mi }
+          startupProbe:
+            httpGet: { path: /health/ready, port: share }
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /health/ready, port: share }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health/live, port: share }
+            periodSeconds: 20
+          volumeMounts:
+            - { name: share, mountPath: /share }
+      volumes:
+        - name: share
+          persistentVolumeClaim: { claimName: socrates-share }
 ---
 # A fixed ClusterIP so tailscale serve and cloudflared can point at it. Taken: .100 Orbit, .101 Identity, .102 Sprawl,
 # .103 VictoriaMetrics, .104 DELPHI. Re-check before applying: kubectl get svc -A -o wide | grep '10.43.0.10'
@@ -161,6 +243,18 @@ spec:
   ports:
     - { name: ui, port: 8080, targetPort: ui }
     - { name: mcp, port: 8081, targetPort: mcp }
+---
+# For cloudflared. Check that .107 is free before applying (.106 is Hey Ann).
+apiVersion: v1
+kind: Service
+metadata:
+  name: socrates-share
+  namespace: socrates
+spec:
+  type: ClusterIP
+  clusterIP: 10.43.0.107
+  selector: { app: socrates-share }
+  ports:
     - { name: share, port: 8082, targetPort: share }
 ---
 apiVersion: networking.k8s.io/v1
@@ -191,7 +285,6 @@ spec:
       ports:
         - { protocol: TCP, port: 8080 }
         - { protocol: TCP, port: 8081 }
-        - { protocol: TCP, port: 8082 }
     # Orbit Hub (M2): the MCP listener only, from the Hub pod only (namespace and pod label together).
     - from:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: hub } }
@@ -204,3 +297,20 @@ spec:
           podSelector: { matchLabels: { app: heyann } }
       ports:
         - { protocol: TCP, port: 8082 }
+---
+# The public pod: in from the node (cloudflared, probes), out to nowhere. Not even to the Socrates pod or DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: socrates-share
+  namespace: socrates
+spec:
+  podSelector:
+    matchLabels: { app: socrates-share }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock: { cidr: 10.42.0.1/32 }
+      ports:
+        - { protocol: TCP, port: 8082 }
+  egress: []

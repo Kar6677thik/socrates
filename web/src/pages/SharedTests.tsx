@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { Link, useLocation } from 'wouter';
 import { api, useApi, invalidate, ago, fmtMs, pct, TYPE_LABELS, type QType } from '../lib/api';
-import { MdLine } from '../lib/md';
+import { Md, MdLine } from '../lib/md';
 import { Badge, Button, Card, CopyBox, Empty, PageHeader, toast } from '../components/ui';
-import { NOT_SET_UP, ShareDialog, type SharedTest } from '../components/ShareDialog';
+import { NOT_SET_UP, PasswordDialog, ShareDialog, type Opened, type SharedTest } from '../components/ShareDialog';
 import { SharedResult, type SharedRunResult } from '../components/SharedResult';
 import { parseIds } from '../lib/ids';
 
@@ -19,8 +19,8 @@ const settingsLine = (t: SharedTest) => [
   t.attempts === 0 ? 'unlimited tries' : t.attempts === 1 ? 'one try' : `${t.attempts} tries`,
   t.answers === 'after' ? 'answers after submitting' : t.answers === 'closed' ? 'answers once closed' : 'answers never shown',
 ].join(' · ');
-const Status = ({ t }: { t: SharedTest }) => <Badge tone={t.status === 'open' ? 'good' : 'neutral'}>{t.status === 'open' ? 'Open' : t.status === 'closed' ? 'Closed' : 'Expired'}</Badge>;
-const until = (t: SharedTest) => (t.status === 'open' ? (t.expires_at ? `until ${day(t.expires_at)}` : 'no end date') : t.status === 'expired' ? `since ${day(t.expires_at!)}` : `since ${day(t.closed_at!)}`);
+const Status = ({ t }: { t: SharedTest }) => <Badge tone={t.status === 'open' ? 'good' : t.status === 'draft' ? 'warn' : 'neutral'}>{{ draft: 'Draft', open: 'Open', closed: 'Closed', expired: 'Expired' }[t.status]}</Badge>;
+const until = (t: SharedTest) => (t.status === 'draft' ? `made ${day(t.created_at)}${t.created_by === 'user' ? '' : ' by an agent'}, nobody can open it yet` : t.status === 'open' ? (t.expires_at ? `until ${day(t.expires_at)}` : 'no end date') : t.status === 'expired' ? `since ${day(t.expires_at!)}` : `since ${day(t.closed_at!)}`);
 
 /** Run an action on a shared test and refresh. */
 async function act(fn: () => Promise<unknown>, done?: string) {
@@ -34,9 +34,9 @@ export default function SharedTests() {
   const [creating, setCreating] = useState(false);
   return (
     <div className="fade-in">
-      <PageHeader title="Shared tests" sub="Mock tests other people take from a link, without an account. Their answers never change your own progress." actions={data?.enabled && <Button variant="primary" onClick={() => setCreating(true)}>New shared test</Button>} />
+      <PageHeader title="Shared tests" sub="Mock tests other people take with a link, a test name and a password. Their answers never change your own progress." actions={data?.enabled && <Button variant="primary" onClick={() => setCreating(true)}>New shared test</Button>} />
       {data && !data.enabled && <p className="mb-6 rounded-xl border border-line bg-panel px-4 py-3 text-muted">{NOT_SET_UP}</p>}
-      {data?.enabled && !data.items.length && <Empty title="Nothing shared yet">Press Share on a practice set, or make a test from tags or chosen questions. You get a link to send.</Empty>}
+      {data?.enabled && !data.items.length && <Empty title="Nothing shared yet">Press Share on a practice set, or make a test from tags or chosen questions. You get a link and a password to send.</Empty>}
       <div className="space-y-3">
         {data?.items.map((t) => (
           <Card key={t.id} className="p-4">
@@ -44,11 +44,11 @@ export default function SharedTests() {
               <div className="min-w-0 max-w-full">
                 <div className="flex items-center gap-2"><Link href={`/shared/${t.id}`} className="font-medium truncate hover:underline underline-offset-2">{t.title}</Link><Status t={t} /></div>
                 <div className="text-[12.5px] text-muted mt-0.5">{settingsLine(t)}</div>
-                <div className="text-[12px] text-faint mt-1 tabular-nums">{t.finished ? `${t.finished} finished · average ${pct(t.average)}` : 'Nobody has finished it yet'}{t.started > t.finished ? ` · ${t.started - t.finished} in progress` : ''} · {until(t)}</div>
+                <div className="text-[12px] text-faint mt-1 tabular-nums">{t.status !== 'draft' && <>{t.finished ? `${t.finished} finished · average ${pct(t.average)}` : 'Nobody has finished it yet'}{t.started > t.finished ? ` · ${t.started - t.finished} in progress` : ''} · </>}{until(t)}</div>
               </div>
               <div className="flex gap-1.5 shrink-0">
                 {t.status === 'open' && t.url && <Button size="sm" onClick={() => copy(t)}>Copy link</Button>}
-                <Link href={`/shared/${t.id}`} className="inline-flex items-center h-7 px-2.5 rounded-lg border border-line bg-panel text-[12.5px] font-medium hover:border-line-strong hover:bg-hover">Results</Link>
+                <Link href={`/shared/${t.id}`} className="inline-flex items-center h-7 px-2.5 rounded-lg border border-line bg-panel text-[12.5px] font-medium hover:border-line-strong hover:bg-hover">{t.status === 'draft' ? 'Look it over' : 'Results'}</Link>
               </div>
             </div>
           </Card>
@@ -64,11 +64,16 @@ export function SharedTestPage({ id }: { id: number }) {
   const { data, error } = useApi<Results>(`/shared-tests/${id}`, { refetchInterval: 30_000 });
   const [editing, setEditing] = useState(false);
   const [all, setAll] = useState(false);
+  const [opened, setOpened] = useState<Opened | null>(null);
   if (error) return <Empty title="Shared test not found"><Link href="/shared" className="underline">All shared tests</Link></Empty>;
   if (!data) return null;
   const { test: t, runs, questions } = data;
   const finished = runs.filter((r) => r.submitted_at !== null);
-  const shown = all ? questions : questions.slice(0, 8);
+  const draft = t.status === 'draft';
+  const shown = all || draft ? questions : questions.slice(0, 8);
+  const password = () => {
+    if (draft || window.confirm('Make a new password? The old one stops working. People in the middle of the test carry on.')) act(async () => setOpened(await api.post<Opened>(`/shared-tests/${id}/password`, {})));
+  };
   const del = async () => {
     if (window.confirm(`Delete "${t.title}"${runs.length ? ` and ${runs.length} result${runs.length === 1 ? '' : 's'}` : ''}? The link stops working. This cannot be undone.`) && (await act(() => api.del(`/shared-tests/${id}`)))) nav('/shared');
   };
@@ -83,13 +88,21 @@ export function SharedTestPage({ id }: { id: number }) {
         </div>
         <div className="flex gap-1.5 shrink-0">
           <Button size="sm" onClick={() => setEditing(true)}>Edit</Button>
-          {t.status !== 'expired' && <Button size="sm" onClick={() => setClosed(t, t.status === 'open')}>{t.status === 'open' ? 'Close' : 'Open again'}</Button>}
+          {!draft && <Button size="sm" onClick={password}>New password</Button>}
+          {(t.status === 'open' || t.status === 'closed') && <Button size="sm" onClick={() => setClosed(t, t.status === 'open')}>{t.status === 'open' ? 'Close' : 'Open again'}</Button>}
           <Button size="sm" variant="danger" onClick={del}>Delete</Button>
         </div>
       </div>
       {t.url && <CopyBox text={t.url} />}
+      {t.intro && draft && <Md src={t.intro} className="mb-4 text-muted" />}
+      {draft && (
+        <div className="rounded-xl border border-line bg-panel px-4 py-3 flex items-center justify-between gap-4 max-sm:flex-col max-sm:items-start">
+          <p className="text-muted">{t.created_by === 'user' ? 'This test' : 'An agent prepared this test. It'} is not open to anyone. Check the questions below, then open it to get the link and password.</p>
+          <Button variant="primary" className="shrink-0" onClick={password}>Open to people</Button>
+        </div>
+      )}
 
-      <h2 className="font-medium mt-8 mb-3">People <span className="text-faint font-normal text-[12px]">{finished.length ? `${finished.length} finished · average ${pct(t.average)}` : ''}</span></h2>
+      {!draft && <><h2 className="font-medium mt-8 mb-3">People <span className="text-faint font-normal text-[12px]">{finished.length ? `${finished.length} finished · average ${pct(t.average)}` : ''}</span></h2>
       {!runs.length ? <Empty title="Nobody has taken it yet">Results appear here as people finish.</Empty> : (
         <Card className="overflow-x-auto">
           <table className="w-full text-[13.5px]">
@@ -108,23 +121,24 @@ export function SharedTestPage({ id }: { id: number }) {
             </tbody>
           </table>
         </Card>
-      )}
+      )}</>}
 
-      {finished.length > 0 && (
+      {(finished.length > 0 || draft) && (
         <>
-          <h2 className="font-medium mt-8 mb-3">Questions, most missed first</h2>
+          <h2 className="font-medium mt-8 mb-3">{draft ? 'Questions' : 'Questions, most missed first'}</h2>
           <Card className="overflow-hidden">
             {shown.map((q, i) => (
               <Link key={q.n} href={`/library/${q.question_id}`} className={`flex items-center gap-3 px-4 h-12 hover:bg-hover ${i ? 'border-t border-line' : ''}`}>
                 <MdLine src={q.prompt} className="flex-1 min-w-0 text-[13.5px]" />
                 <span className="text-[12px] text-faint whitespace-nowrap max-sm:hidden">{TYPE_LABELS[q.type]}</span>
-                <span className="text-[12.5px] text-muted tabular-nums whitespace-nowrap">{q.right} of {q.of} right{q.blank ? ` · ${q.blank} blank` : ''}</span>
+                {!draft && <span className="text-[12.5px] text-muted tabular-nums whitespace-nowrap">{q.right} of {q.of} right{q.blank ? ` · ${q.blank} blank` : ''}</span>}
               </Link>
             ))}
           </Card>
           {questions.length > shown.length && <Button variant="ghost" size="sm" className="mt-2" onClick={() => setAll(true)}>Show all {questions.length}</Button>}
         </>
       )}
+      {opened && <PasswordDialog {...opened} onClose={() => setOpened(null)} />}
       {editing && <ShareDialog test={t} onClose={() => setEditing(false)} />}
     </div>
   );

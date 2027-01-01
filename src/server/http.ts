@@ -1,8 +1,8 @@
-// HTTP surface. Up to three Hono apps:
+// HTTP surface of the owner's server. Up to two Hono apps:
 //   ui   UI + JSON API + owner login + health. Local: also /mcp with the local bearer token.
 //   mcp  (only with OAuth configured) /mcp with Orbit Identity tokens, its discovery documents and health.
 //        Nothing else: a misrouted public request can never reach the UI or the API.
-//   share (only with SOCRATES_SHARE_PORT) shared tests for people without a login; see share.ts.
+// Shared tests for people without a login are a process of their own: see share-main.ts.
 import { Hono, type Context } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { bodyLimit } from 'hono/body-limit';
@@ -25,24 +25,22 @@ import { saveImage, fetchImage, decodeBase64, mimeFor, mediaDir } from '../core/
 import { optimize, applyWeights } from '../core/optimize.ts';
 import { upload, preview as importPreview, commit as importCommit, exportJson, FORMATS, type ImportFormat } from '../core/importer.ts';
 import type { Config } from './config.ts';
-import { shareServer } from './share.ts';
+import { DIST, ROOT, health, hostAllowed, peer, rateLimiter, securityHeaders, viaHttps } from './common.ts';
 import { SESSION_COOKIE, type Owner } from './owner.ts';
 import { challenge, resourceMetadata, type TokenCheck } from './oauth.ts';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-export const DIST = process.env.SOCRATES_UI_DIR ?? join(ROOT, 'web', 'dist');
-const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+/** A second line behind the escaping in render-md.ts: text from agents, imports or people taking shared tests cannot run scripts. */
+const UI_CSP = [
+  "default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "font-src 'self' data:", "img-src 'self' data: blob: https:", "media-src 'self' blob:", "connect-src 'self'",
+  "worker-src 'self'", "manifest-src 'self'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
+].join('; ');
 const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export { rateLimiter } from './common.ts';
 
 export interface Deps {
   owner: Owner | null;
   verifyToken: ((token: string | undefined) => Promise<TokenCheck>) | null;
-}
-
-/** The TCP peer. @hono/node-server passes the Node request as env.incoming; tests pass env.remoteAddress. */
-export function peer(c: Context): string {
-  const env = c.env as { incoming?: { socket?: { remoteAddress?: string } }; remoteAddress?: string } | undefined;
-  return (env?.incoming?.socket?.remoteAddress ?? env?.remoteAddress ?? '').replace(/^::ffff:/, '');
 }
 
 /** Exact IPs and CIDRs as one matcher. */
@@ -62,60 +60,9 @@ export function proxyMatcher(entries: string[]): (ip: string) => boolean {
 
 export const MCP_LIMITS = { burst: 60, perMinute: 120, anonBurst: 10, anonPerMinute: 30 } as const;
 
-/**
- * Token bucket per key: up to `burst` requests at once, refilled at `perMinute`. Returns 0 when the request may go
- * ahead, else the seconds to wait (for Retry-After).
- */
-export function rateLimiter(burst: number, perMinute: number, now: () => number = Date.now) {
-  const buckets = new Map<string, { tokens: number; at: number }>();
-  return (key: string): number => {
-    const t = now();
-    let b = buckets.get(key);
-    if (!b) {
-      if (buckets.size > 1000) buckets.clear();
-      b = { tokens: burst, at: t };
-      buckets.set(key, b);
-    }
-    b.tokens = Math.min(burst, b.tokens + ((t - b.at) / 60_000) * perMinute);
-    b.at = t;
-    if (b.tokens >= 1) {
-      b.tokens -= 1;
-      return 0;
-    }
-    return Math.max(1, Math.ceil(((1 - b.tokens) * 60_000) / perMinute / 1000));
-  };
-}
-
-/** HTTPS as seen by the client: X-Forwarded-Proto counts only from a trusted proxy. */
-export function viaHttps(c: Context, trusted: (ip: string) => boolean): boolean {
-  if (!trusted(peer(c))) return false;
-  return (c.req.header('x-forwarded-proto') ?? '').split(',')[0].trim().toLowerCase() === 'https';
-}
-
-export const hostAllowed = (host: string | undefined, allowed: string[]) =>
-  !!host && (LOCAL_HOST.test(host) || allowed.some((h) => h.toLowerCase() === host.toLowerCase()));
-
 function safeEqual(a: string, b: string): boolean {
   const x = Buffer.from(a), y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
-}
-
-export function securityHeaders(c: Context) {
-  c.header('X-Content-Type-Options', 'nosniff');
-  c.header('Referrer-Policy', 'no-referrer');
-  c.header('X-Frame-Options', 'DENY');
-}
-
-export function health(r: Hono, app: App) {
-  r.get('/health/live', (c) => c.json({ status: 'Healthy' }));
-  r.get('/health/ready', (c) => {
-    try {
-      app.db.prepare('SELECT 1').get();
-      return c.json({ status: 'Ready' });
-    } catch {
-      return c.json({ status: 'NotReady' }, 503);
-    }
-  });
 }
 
 /** One stateless MCP server per request. scopes undefined = fully trusted local caller. */
@@ -128,11 +75,10 @@ async function handleMcp(app: App, req: Request, scopes?: ReadonlySet<string>, v
   return transport.handleRequest(req);
 }
 
-export function createServers(app: App, cfg: Config, deps: Deps): { ui: Hono; mcp: Hono | null; share: Hono | null } {
+export function createServers(app: App, cfg: Config, deps: Deps): { ui: Hono; mcp: Hono | null } {
   return {
     ui: uiServer(app, cfg, deps),
     mcp: cfg.oauth && deps.verifyToken ? mcpServer(app, cfg, deps.verifyToken) : null,
-    share: cfg.shareOrigin ? shareServer(app, cfg) : null,
   };
 }
 
@@ -148,9 +94,10 @@ function uiServer(app: App, cfg: Config, deps: Deps): Hono {
   root.use('*', async (c, next) => {
     await next();
     securityHeaders(c);
+    c.header('Content-Security-Policy', UI_CSP);
     if (c.req.path.startsWith('/api/') || c.req.path.startsWith('/health/')) c.header('Cache-Control', 'no-store');
   });
-  health(root, app);
+  health(root, app.db);
 
   // Exact Host only (DNS rebinding, stray tunnels), then HTTPS when deployed.
   root.use('*', async (c, next) => {
@@ -359,7 +306,12 @@ function uiServer(app: App, cfg: Config, deps: Deps): Hono {
   api.post('/practice-sets/:id/start', (c) => c.json(app.practice.start(num(c.req.param('id')))));
   // ---- Shared tests: what the owner sees. People taking them use the share listener.
   api.get('/shared-tests', (c) => c.json({ enabled: !!cfg.shareOrigin, items: app.shares.list() }));
-  api.post('/shared-tests', async (c) => c.json(app.shares.create(await c.req.json())));
+  // The owner making a test is the owner opening it; what an agent makes waits as a draft for /password.
+  api.post('/shared-tests', async (c) => {
+    const { left_out, id } = app.shares.create(await c.req.json());
+    return c.json({ ...app.shares.newPassword(id), left_out });
+  });
+  api.post('/shared-tests/:id/password', (c) => c.json(app.shares.newPassword(num(c.req.param('id')))));
   api.post('/shared-tests/preview', async (c) => c.json(app.shares.preview(await c.req.json())));
   api.get('/shared-tests/:id', (c) => c.json(app.shares.results(num(c.req.param('id')))));
   api.patch('/shared-tests/:id', async (c) => c.json(app.shares.update(num(c.req.param('id')), await c.req.json())));
@@ -498,7 +450,7 @@ function mcpServer(app: App, cfg: Config, verify: (token: string | undefined) =>
     securityHeaders(c);
     c.header('Cache-Control', 'no-store');
   });
-  health(root, app);
+  health(root, app.db);
   root.use('*', async (c, next) => {
     if (!hostAllowed(c.req.header('host'), hosts)) return c.json({ error: 'Unknown host.' }, 403);
     if (!viaHttps(c, mcpTrusted)) return c.json({ error: 'HTTPS is required.' }, 403);

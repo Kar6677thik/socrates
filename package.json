@@ -13,6 +13,7 @@
     "build": "vite build --config web/vite.config.ts",
     "start": "node --no-warnings src/server/start.ts",
     "serve": "node --no-warnings src/server/index.ts",
+    "share": "node --no-warnings --permission --allow-fs-read=. --allow-fs-write=./data/share src/server/share-main.ts",
     "credentials": "node --no-warnings scripts/credentials.ts",
     "mcp": "node --no-warnings src/mcp/stdio.ts",
     "seed": "node --no-warnings src/core/seed.ts",

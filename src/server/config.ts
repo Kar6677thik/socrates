@@ -45,8 +45,7 @@ export interface Config {
   /** Browser origins allowed to call /mcp (requests without Origin are always allowed). */
   mcpAllowedOrigins: string[];
   oauth: OAuthConfig | null;
-  /** Listener for shared tests, the only part people without a login may reach. Null: sharing is off. */
-  sharePort: number | null;
+  /** Address of the public share server (share-main.ts), for the links. Null: sharing is off. */
   shareOrigin: string | null;
 }
 
@@ -107,18 +106,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (mcpPort !== null && !oauth) throw new Error('SOCRATES_MCP_PORT is only for OAuth MCP: also set SOCRATES_OAUTH_ISSUER and the other SOCRATES_OAUTH_* settings.');
   const mcpAllowedOrigins = list(env.SOCRATES_MCP_ALLOWED_ORIGINS).map((o) => httpsOrigin(o, 'SOCRATES_MCP_ALLOWED_ORIGINS'));
 
-  // Shared tests get a listener and a host name of their own, so a public route can never lead to the UI or to MCP.
+  // Shared tests are served by a process of their own (share-main.ts) under a host name of their own. Here only their
+  // address matters. Locally the port is enough.
   const sharePort = port(env.SOCRATES_SHARE_PORT, 'SOCRATES_SHARE_PORT', null);
-  let shareOrigin: string | null = null;
-  if (sharePort === null) {
-    if (env.SOCRATES_SHARE_ORIGIN) throw new Error('SOCRATES_SHARE_ORIGIN needs SOCRATES_SHARE_PORT: shared tests run on their own listener.');
-  } else {
-    if (sharePort === uiPort || sharePort === mcpPort) throw new Error('SOCRATES_SHARE_PORT must differ from PORT and SOCRATES_MCP_PORT.');
-    if (env.SOCRATES_SHARE_ORIGIN) shareOrigin = httpsOrigin(env.SOCRATES_SHARE_ORIGIN, 'SOCRATES_SHARE_ORIGIN');
-    else if (deployed) throw new Error('SOCRATES_SHARE_ORIGIN (the public address of shared tests) is required with SOCRATES_SHARE_PORT.');
-    else shareOrigin = `http://localhost:${sharePort}`;
-    if (shareOrigin === publicOrigin || shareOrigin === mcpPublicOrigin) throw new Error('SOCRATES_SHARE_ORIGIN must be a host name of its own, not the UI\'s or the MCP server\'s.');
-  }
+  if (sharePort !== null && (sharePort === uiPort || sharePort === mcpPort)) throw new Error('SOCRATES_SHARE_PORT must differ from PORT and SOCRATES_MCP_PORT.');
+  if (sharePort !== null && deployed && !env.SOCRATES_SHARE_ORIGIN) throw new Error('SOCRATES_SHARE_ORIGIN (the public address of shared tests) is required when deployed.');
+  const shareOrigin = env.SOCRATES_SHARE_ORIGIN ? httpsOrigin(env.SOCRATES_SHARE_ORIGIN, 'SOCRATES_SHARE_ORIGIN') : sharePort !== null ? `http://localhost:${sharePort}` : null;
+  if (shareOrigin && (shareOrigin === publicOrigin || shareOrigin === mcpPublicOrigin)) throw new Error('SOCRATES_SHARE_ORIGIN must be a host name of its own, not the UI\'s or the MCP server\'s.');
 
   const trustedProxies = list(env.SOCRATES_TRUSTED_PROXY);
   for (const p of trustedProxies) if (!/^[0-9a-f.:]+$/i.test(p)) throw new Error(`SOCRATES_TRUSTED_PROXY: "${p}" is not an IP address`);
@@ -134,7 +128,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       throw new Error('SOCRATES_REWARDS_URL must be an absolute http(s) URL.');
     if (!rewardsKeyFile) throw new Error('SOCRATES_REWARDS_URL needs SOCRATES_REWARDS_KEY_FILE (the signing key).');
   } else if (rewardsKeyFile) throw new Error('SOCRATES_REWARDS_KEY_FILE is set but SOCRATES_REWARDS_URL is not.');
-  if ((deployed || oauth || shareOrigin?.startsWith('https:')) && trustedProxies.length === 0)
+  if ((deployed || oauth) && trustedProxies.length === 0)
     throw new Error('Set SOCRATES_TRUSTED_PROXY to the address of the HTTPS proxy (tailscale serve / cloudflared).');
 
   return {
@@ -153,9 +147,33 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mcpPublicOrigin,
     mcpAllowedOrigins,
     oauth,
-    sharePort,
     shareOrigin,
   };
+}
+
+export interface ShareConfig { port: number; host: string; origin: string; trustedProxies: string[] }
+
+/** Settings of the public share server. It refuses to start when it was handed the owner's secrets. */
+export function loadShareConfig(env: NodeJS.ProcessEnv = process.env): ShareConfig {
+  const mine = ['SOCRATES_SHARE_PORT', 'SOCRATES_SHARE_ORIGIN', 'SOCRATES_SHARE_DIR', 'SOCRATES_TRUSTED_PROXY', 'SOCRATES_UI_DIR', 'SOCRATES_DATA', 'SOCRATES_MODELS', 'SOCRATES_MODELS_OFFLINE', 'SOCRATES_EMBEDDINGS'];
+  const sharePort = port(env.SOCRATES_SHARE_PORT, 'SOCRATES_SHARE_PORT', 4322)!;
+  const origin = env.SOCRATES_SHARE_ORIGIN ? httpsOrigin(env.SOCRATES_SHARE_ORIGIN, 'SOCRATES_SHARE_ORIGIN') : `http://localhost:${sharePort}`;
+  const trustedProxies = list(env.SOCRATES_TRUSTED_PROXY);
+  for (const p of trustedProxies) if (!isIP(p)) throw new Error(`SOCRATES_TRUSTED_PROXY: "${p}" is not an IP address`);
+  if (origin.startsWith('https:')) {
+    const extra = Object.keys(env).filter((k) => k.startsWith('SOCRATES_') && !mine.includes(k));
+    if (extra.length) throw new Error(`The public share server must not be given the owner's settings: ${extra.join(', ')}`);
+    if (!trustedProxies.length) throw new Error('Set SOCRATES_TRUSTED_PROXY to the address of the HTTPS proxy (cloudflared).');
+    if (!env.SOCRATES_SHARE_DIR) throw new Error('Set SOCRATES_SHARE_DIR to the directory that holds only the shared tests.');
+  }
+  return { port: sharePort, host: env.HOST ?? '127.0.0.1', origin, trustedProxies };
+}
+
+/** On the internet only under Node's permission model (npm run share has the flags): no programs, threads or addons. */
+export function checkConfined(cfg: ShareConfig, permission = process.permission as { has(scope: string): boolean } | undefined) {
+  if (!cfg.origin.startsWith('https:')) return;
+  if (!permission || ['child', 'worker', 'addon', 'fs.write'].some((s) => permission.has(s)))
+    throw new Error('The public share server must run with node --permission, without child processes, workers, addons or general write access.');
 }
 
 /** An exact IP, or a CIDR with a sensible prefix (never 0.0.0.0/0: at least /8 for IPv4, /16 for IPv6). */

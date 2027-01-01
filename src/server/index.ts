@@ -1,6 +1,7 @@
 import { serve } from '@hono/node-server';
 import { App } from '../core/app.ts';
 import { backupIfDue } from '../core/db.ts';
+import { backupShareDb } from '../core/share-db.ts';
 import { loadConfig } from './config.ts';
 import { Owner } from './owner.ts';
 import { tokenVerifier } from './oauth.ts';
@@ -13,13 +14,18 @@ const owner = cfg.credentialFile && cfg.totpFile ? Owner.fromFiles(cfg.credentia
 const verifyToken = cfg.oauth ? tokenVerifier(cfg.oauth) : null;
 
 const app = new App();
-const { ui, mcp, share } = createServers(app, cfg, { owner, verifyToken });
+const { ui, mcp } = createServers(app, cfg, { owner, verifyToken });
 
 const runBackup = () => {
   try {
     backupIfDue(app.db, app.dbPath);
   } catch (e: any) {
     console.error(`[socrates] Backup failed: ${e.message}`);
+  }
+  try {
+    if (cfg.shareOrigin) backupShareDb(app.shares.sdb, app.shares.path, app.dbPath);
+  } catch (e: any) {
+    console.error(`[socrates] Backup of the shared tests failed: ${e.message}`);
   }
 };
 setTimeout(runBackup, 60_000).unref();
@@ -57,10 +63,10 @@ if (mcp && cfg.mcpPort) {
   }));
 }
 
-if (share && cfg.sharePort) {
-  servers.push(serve({ fetch: share.fetch, port: cfg.sharePort, hostname: cfg.host }, () => {
-    console.log(`Shared    ${cfg.shareOrigin}/t/…  (shared tests only; listening on ${cfg.host}:${cfg.sharePort})`);
-  }));
+if (cfg.shareOrigin) {
+  // Makes the file the public process waits for.
+  try { app.shares.runs; console.log(`Shared    ${cfg.shareOrigin}/t/…  (served by its own process: npm run share)`); }
+  catch (e: any) { console.error(`[socrates] Shared tests are not available: ${e.message}`); }
 }
 
 // Kubernetes stops the pod with SIGTERM: stop accepting requests, then close SQLite cleanly.
@@ -71,6 +77,7 @@ const stop = () => {
   sender?.stop();
   let open = servers.length;
   const done = () => {
+    try { app.shares.close(); } catch {}
     try { app.db.close(); } catch {}
     process.exit(0);
   };

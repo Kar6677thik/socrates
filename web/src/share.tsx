@@ -9,9 +9,10 @@ import { emptyAnswer, fromResponse, hasAnswer, toResponse, type Answer, type Set
 import { ExamScreen } from './components/ExamScreen';
 import { SharedResult, sharedQuestion, type SharedRunResult } from './components/SharedResult';
 
+interface Entry { test: string; password: string }
 interface Info { title: string; intro: string | null; status: 'open' | 'closed' | 'expired'; questions: number; time_limit_s: number | null; attempts: number; answers: 'after' | 'closed' | 'never'; expires_at: number | null }
 interface Taking { phase: 'taking'; title: string; name: string; now: number; started_at: number; deadline: number; timed: boolean; questions: Pick<PublicQuestion, 'id' | 'type' | 'prompt' | 'spec'>[]; answers: Record<string, unknown> }
-type Run = Taking | SharedRunResult;
+type Run = Taking | (SharedRunResult & { can_retry: boolean });
 
 const token = location.pathname.split('/')[2] ?? '';
 const RUN_KEY = `run:${token}`;
@@ -51,7 +52,8 @@ const date = (t: number) => new Date(t).toLocaleString(undefined, { dateStyle: '
 const Page = ({ children }: { children: ReactNode }) => <main className="max-w-[820px] mx-auto px-6 max-sm:px-4 pt-[8vh] pb-16 fade-in">{children}</main>;
 
 function App() {
-  const [info, setInfo] = useState<Info | null>(null);
+  const [entered, setEntered] = useState<{ info: Info; entry: Entry } | null>(null);
+  const [ready, setReady] = useState(false);
   const [run, setRun] = useState<Run | null>(null);
   const [key, setKey] = useState(() => store.get(RUN_KEY));
   const [error, setError] = useState<CallError | null>(null);
@@ -60,13 +62,12 @@ function App() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const i = await call<Info>('GET', '');
       const k = store.get(RUN_KEY);
       if (k) {
         try { setRun(await call<Run>('GET', '/run', undefined, k)); }
         catch (e: any) { if (e.code !== 'no_run') throw e; store.del(RUN_KEY); setKey(null); }
       }
-      setInfo(i);
+      setReady(true);
     } catch (e: any) { setError(e); }
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -74,33 +75,67 @@ function App() {
   if (error)
     return (
       <Page>
-        <h1 className="text-[22px] font-semibold tracking-[-0.01em]">{error.code === 'not_found' ? 'This link does not work' : 'The test could not be opened'}</h1>
-        <p className="text-muted mt-2">{error.code === 'not_found' ? 'It may have been removed, or part of the address is missing. Ask the person who sent it for a new one.' : error.message}</p>
-        {error.code !== 'not_found' && <Button className="mt-5" onClick={load}>Try again</Button>}
+        <h1 className="text-[22px] font-semibold tracking-[-0.01em]">The test could not be opened</h1>
+        <p className="text-muted mt-2">{error.message}</p>
+        <Button className="mt-5" onClick={load}>Try again</Button>
       </Page>
     );
-  if (!info) return null;
+  if (!ready) return null;
   if (run?.phase === 'taking' && key) return <Take key={key} run={run} runKey={key} onDone={setRun} />;
   if (run?.phase === 'done' && !again)
     return (
       <Page>
         <SharedResult r={run} heading={`${run.title} · ${run.name}`}>
           {!run.questions && <p className="mt-8 text-muted">{run.answers === 'never' ? 'The answers are not shown for this test.' : 'You can see the answers once the test has closed. Open this link again then, in this browser.'}</p>}
-          {info.status === 'open' && info.attempts !== 1 && <Button className="mt-6" onClick={() => setAgain(true)}>Take it again</Button>}
+          {run.can_retry && <Button className="mt-6" onClick={() => setAgain(true)}>Take it again</Button>}
         </SharedResult>
       </Page>
     );
-  return <Start info={info} name={run?.name ?? ''} onStart={(k, r) => { store.set(RUN_KEY, k); setKey(k); setRun(r); setAgain(false); }} onBack={run ? () => setAgain(false) : undefined} />;
+  const onBack = run ? () => setAgain(false) : undefined;
+  if (!entered) return <Enter onEnter={(info, entry) => setEntered({ info, entry })} onBack={onBack} />;
+  return <Start {...entered} name={run?.name ?? ''} onStart={(k, r) => { store.set(RUN_KEY, k); setKey(k); setRun(r); setAgain(false); }} onBack={onBack} />;
 }
 
-function Start({ info, name: known, onStart, onBack }: { info: Info; name: string; onStart: (key: string, run: Taking) => void; onBack?: () => void }) {
+/** The link alone opens nothing: the name of the test and its password come from the person who shared it. */
+function Enter({ onEnter, onBack }: { onEnter: (info: Info, entry: Entry) => void; onBack?: () => void }) {
+  const [test, setTest] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const enter = async () => {
+    setBusy(true);
+    setProblem(null);
+    const entry = { test: test.trim(), password: password.trim() };
+    try { onEnter(await call<Info>('POST', '/open', entry), entry); }
+    catch (e: any) { setProblem(e.message); setBusy(false); }
+  };
+  return (
+    <Page>
+      <form className="max-w-sm" onSubmit={(e) => { e.preventDefault(); enter(); }}>
+        <h1 className="text-[26px] font-semibold tracking-[-0.02em]">Open the test</h1>
+        <p className="mt-2 text-muted">Type the test name and password you were given with this link.</p>
+        <div className="mt-7 space-y-4">
+          <Field label="Test name"><input className="field h-10 text-[15px]" value={test} maxLength={200} autoFocus autoComplete="off" onChange={(e) => setTest(e.target.value)} aria-invalid={!!problem} /></Field>
+          <Field label="Password"><input className="field h-10 text-[15px] font-mono" value={password} maxLength={100} autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false} placeholder="XXXX-XXXX-XXXX" onChange={(e) => setPassword(e.target.value)} aria-invalid={!!problem} /></Field>
+        </div>
+        {problem && <p role="alert" className="mt-4 text-bad">{problem}</p>}
+        <div className="mt-6 flex gap-2">
+          <Button type="submit" variant="primary" size="lg" disabled={busy || !test.trim() || !password.trim()}>{busy ? 'Opening…' : 'Continue'}</Button>
+          {onBack && <Button type="button" variant="ghost" size="lg" onClick={onBack}>Back to my result</Button>}
+        </div>
+      </form>
+    </Page>
+  );
+}
+
+function Start({ info, entry, name: known, onStart, onBack }: { info: Info; entry: Entry; name: string; onStart: (key: string, run: Taking) => void; onBack?: () => void }) {
   const [name, setName] = useState(known);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const start = async () => {
     setBusy(true);
     setProblem(null);
-    try { const { key, ...run } = await call<Taking & { key: string }>('POST', '/start', { name, person: person() }); onStart(key, run as Taking); }
+    try { const { key, ...run } = await call<Taking & { key: string }>('POST', '/start', { ...entry, name, person: person() }); onStart(key, run as Taking); }
     catch (e: any) { setProblem(e.message); setBusy(false); }
   };
   const facts = [
